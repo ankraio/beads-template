@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Tests for bd-hygiene's daily targets.
+#
+# The tracker's backlog sizes used to be printed at every session start and, in
+# part, in bd-hygiene's hourly report: a count that moved every hour said the
+# same thing every hour. Now they are targets, measured once a day by
+# `bd-health --targets --json` and logged, met or not, with the value a week
+# ago. What these pin: one measurement a day, every value in the log, and a
+# measurement that failed or said nothing is tried again the next hour instead
+# of being recorded as done.
+#
+# Offline: the script is sourced with BD_HYGIENE_LIB=1, bd-health is a fake,
+# and every day is passed in.
+#
+# Run: scripts/test-bd-hygiene
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=/dev/null
+BD_HYGIENE_LIB=1 . "$SCRIPT_DIR/bd-hygiene"
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+LOG=$TMP/hygiene.log
+TARGETS_STATE=$TMP/targets-state
+HEALTH=$TMP/fake-health
+export FAKE_TARGETS=$TMP/targets.json FAKE_HEALTH_CALLS=$TMP/health-calls
+: >"$LOG"
+: >"$FAKE_HEALTH_CALLS"
+
+cat >"$HEALTH" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$FAKE_HEALTH_CALLS"
+[ "$*" = "--targets --json" ] || exit 64
+[ -n "${FAKE_HEALTH_FAIL:-}" ] && exit 1
+cat "$FAKE_TARGETS"
+EOF
+chmod +x "$HEALTH"
+
+# targets <missed names...>: bd-health --targets --json with those five
+# targets, the named ones missed. open-growth carries a value a week ago.
+targets() {
+    jq -n --arg missed "$*" '
+        ($missed | split(" ") | map(select(. != ""))) as $m
+        | ["in-review", "in-review-idle", "in-progress-idle", "open-growth", "open-idle-share"]
+        | map({name: ., value: 10, max: 5, week_ago: (if . == "open-growth" then 3 else null end),
+               met: (. as $n | ($m | index($n)) == null),
+               message: "\(.) says why"})
+        | {date: "2026-12-01", count: length, missed: (map(select(.met == false)) | length), targets: .}' >"$FAKE_TARGETS"
+}
+calls() { grep -c . "$FAKE_HEALTH_CALLS" | tr -d ' '; }
+lines() { grep -c 'targets:' "$LOG" | tr -d ' '; }
+
+echo "targets_daily:"
+targets in-review in-review-idle in-progress-idle open-idle-share
+targets_daily 2026-12-01
+[ "$(calls)" = 1 ] && pass "the first run of a day measures" || fail "the first run of a day measures" "calls=$(calls)"
+grep -q "targets: 4 missed of 5: in-review 10/5 missed, in-review-idle 10/5 missed, in-progress-idle 10/5 missed, open-growth 10/5 (a week ago 3), open-idle-share 10/5 missed" "$LOG" \
+    && pass "every value is logged, met or not, with the value a week ago" || fail "every value is logged, met or not, with the value a week ago" "$(cat "$LOG")"
+[ "$(sed -n 1p "$TARGETS_STATE")" = 2026-12-01 ] && pass "the state holds the day" || fail "the state holds the day" "$(cat "$TARGETS_STATE")"
+
+targets in-review
+targets_daily 2026-12-01
+[ "$(calls)" = 1 ] && pass "the next hour on the same day measures nothing" || fail "the next hour on the same day measures nothing" "bd-health ran again"
+[ "$(lines)" = 1 ] && pass "and logs nothing" || fail "and logs nothing" "$(lines) lines"
+
+targets_daily 2026-12-02
+[ "$(calls)" = 2 ] && [ "$(lines)" = 2 ] && pass "the next day measures and logs again" || fail "the next day measures and logs again" "calls=$(calls) lines=$(lines)"
+tail -1 "$LOG" | grep -q "targets: 1 missed of 5: in-review 10/5 missed, in-review-idle 10/5," \
+    && pass "with that day's values" || fail "with that day's values" "$(tail -1 "$LOG")"
+
+targets
+targets_daily 2026-12-03
+tail -1 "$LOG" | grep -q "targets: 0 missed of 5:" && ! tail -1 "$LOG" | grep -q missed, \
+    && pass "a day with every target met is logged too" || fail "a day with every target met is logged too" "$(tail -1 "$LOG")"
+
+before=$(cat "$TARGETS_STATE")
+FAKE_HEALTH_FAIL=1 targets_daily 2026-12-04
+[ "$(cat "$TARGETS_STATE")" = "$before" ] && pass "a failed measurement leaves the day, so the next hour tries again" \
+    || fail "a failed measurement leaves the day, so the next hour tries again" "$(cat "$TARGETS_STATE")"
+printf '{"count":0,"missed":0,"targets":[]}' >"$FAKE_TARGETS"
+targets_daily 2026-12-04
+[ "$(cat "$TARGETS_STATE")" = "$before" ] && pass "so does a measurement with nothing in it" \
+    || fail "so does a measurement with nothing in it" "$(cat "$TARGETS_STATE")"
+printf 'not json' >"$FAKE_TARGETS"
+targets_daily 2026-12-04
+[ "$(cat "$TARGETS_STATE")" = "$before" ] && pass "and one that is not JSON" \
+    || fail "and one that is not JSON" "$(cat "$TARGETS_STATE")"
+[ "$(lines)" = 3 ] && pass "none of them is logged as a measurement" || fail "none of them is logged as a measurement" "$(lines) lines"
+targets in-review
+targets_daily 2026-12-04
+[ "$(sed -n 1p "$TARGETS_STATE")" = 2026-12-04 ] && [ "$(lines)" = 4 ] \
+    && pass "the hour after, it is measured" || fail "the hour after, it is measured" "$(cat "$TARGETS_STATE") lines=$(lines)"
+
+echo
+if [ "$FAILED" -eq 0 ]; then
+    echo "all bd-hygiene tests passed"
+    exit 0
+fi
+echo "$FAILED test(s) failed"
+exit 1

@@ -388,7 +388,62 @@ check false acme-x7q2 "fix the sweep" "docs/the-sweep-acme-x7q2" "why" \
 check false acme-x7q2 "fix the sweep" "fix/foo-acme-x7q2/bar" "why" \
     "an id embedded inside a path segment is not"
 
-# --- the shared GitHub budget (acme-mfhky) -------------------------------
+# --- 11. a Relied-on line is a record, never a delivery --------------------
+# A PR names the beads its session took a cause from. Reading that line as a
+# citation would close beads the PR only built on.
+RELIED_BODY=$'What changed.\n\nBead: acme-fix1\nRelied-on: acme-lead1, acme-lead2.3\nTested: offline\n'
+check true acme-fix1 "fix the thing" "some-branch" "$RELIED_BODY" \
+    "the Bead: line still delivers beside a Relied-on line"
+check false acme-lead1 "fix the thing" "some-branch" "$RELIED_BODY" \
+    "a bead named only on the Relied-on line is not delivered"
+check false acme-lead2.3 "fix the thing" "some-branch" "$RELIED_BODY" \
+    "nor a dotted child named there"
+check false acme-lead1 "fix the thing" "some-branch" $'What changed.\n\nRelied-on: acme-lead1\n' \
+    "a Relied-on line with no Bead: line, title id or branch id delivers nothing"
+check false acme-lead1 "fix the thing" "some-branch" $'**Relied-on:** acme-lead1\nBeads relied on: acme-lead1\n' \
+    "bold or reworded, it still delivers nothing"
+
+relied() { pr_json "t" "b" "$1" | relied_on_ids acme | tr '\n' ' ' | sed 's/ $//'; }
+relied_check() {
+    # relied_check <expected ids> <body> <name>
+    local got
+    got=$(relied "$2")
+    if [ "$got" = "$1" ]; then pass "$3"; else fail "$3" "relied_on_ids returned '$got', expected '$1'"; fi
+}
+relied_check "acme-lead1 acme-lead2.3" "$RELIED_BODY" "the ids on the Relied-on line are read, sorted, the child whole"
+relied_check "acme-lead1" $'**Relied-on:** acme-lead1' "a bold label is read"
+relied_check "acme-lead1" $'- relied on: ACME-LEAD1' "a list item, a space for the hyphen and upper case are read"
+relied_check "acme-a1 acme-b2" $'Relied-on: acme-a1\ntext\nRelied-on: acme-b2' "two lines are joined"
+relied_check "" $'Relied-on: none' "none is no bead"
+relied_check "" $'We relied on acme-lead1 for the cause.\nThis relied on: nothing' "prose that mentions relying on a bead is not the line"
+relied_check "" $'Bead: acme-fix1\nTested: offline' "a body without the line gives nothing"
+relied_check "" "" "an empty body gives nothing"
+
+run_dir=$(mktemp -d)
+pr_json "fix" "b" "$RELIED_BODY" >"$(pr_cache_file acme/api 101)"
+pr_json "fix" "b" $'Bead: acme-fix1\nRelied-on: acme-fix1, acme-lead4, acme-lead1\n' >"$(pr_cache_file acme/worker 7)"
+pr_json "fix" "b" $'Bead: acme-fix1\n' >"$(pr_cache_file acme/web 9)"
+note=$(relied_on_note acme-fix1 " acme/api#101 acme/worker#7 acme/web#9 acme/none#1")
+want_first="Relied-on: acme-lead1, acme-lead2.3, acme-lead4"
+if [ "${note%%$'\n'*}" = "$want_first" ]; then
+    pass "the record names every bead the merged PRs relied on, once, without the bead itself"
+else
+    fail "the record names every bead the merged PRs relied on, once, without the bead itself" "first line: '${note%%$'\n'*}'"
+fi
+case "$note" in
+    *"from https://github.com/acme/api/pull/101 https://github.com/acme/worker/pull/7:"*) pass "and the pull requests it was read from, not the one without the line" ;;
+    *) fail "and the pull requests it was read from, not the one without the line" "got: $note" ;;
+esac
+note=$(relied_on_note acme-fix1 " acme/web#9")
+if [ -z "$note" ]; then pass "a PR without the line leaves no record"; else fail "a PR without the line leaves no record" "got: $note"; fi
+pr_json "fix" "b" $'Bead: acme-fix1\nRelied-on: acme-fix1\n' >"$(pr_cache_file acme/mobile 3)"
+note=$(relied_on_note acme-fix1 " acme/mobile#3")
+if [ -z "$note" ]; then pass "a PR that names only the bead it delivers leaves no record"; else fail "a PR that names only the bead it delivers leaves no record" "got: $note"; fi
+note=$(relied_on_note acme-fix1.2 " acme/api#101")
+if [ "${note%%$'\n'*}" = "Relied-on: acme-lead1, acme-lead2.3" ]; then pass "a child bead's record reads the same tracker prefix"; else fail "a child bead's record reads the same tracker prefix" "got: $note"; fi
+rm -rf "$run_dir"
+
+# --- the shared GitHub budget -------------------------------
 # rate_decision is the whole policy for "may this sweep keep spending the
 # token's budget": carry on, wait out a reset that is close, or stop. Its
 # failure modes are both quiet — a sweep that never stops drains the budget

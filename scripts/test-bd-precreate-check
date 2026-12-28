@@ -97,6 +97,41 @@ else
     bad "fails open when the corpus cannot be read" "expected exit 0, got: $output"
 fi
 
+# A parked bead is out of `bd list` (a frozen status) and must still be found:
+# nobody took it the first time, so it is the finding most likely to be filed
+# twice. Here the real twin is parked and read through bd.
+FAKE=$(mktemp -d)
+jq '[.[] | select(.id != "acme-qtqrn")]' "$BD_PRECREATE_CORPUS" > "$FAKE/open.json"
+jq '[.[] | select(.id == "acme-qtqrn") | .status = "parked"]' "$BD_PRECREATE_CORPUS" > "$FAKE/parked.json"
+cat > "$FAKE/bd" <<'FAKE_BD'
+#!/bin/sh
+case "$*" in
+    "list --json") cat "$FAKE_DIR/open.json" ;;
+    "list --status parked --limit 0 --json")
+        if [ -n "${FAKE_NO_PARKED:-}" ]; then echo "Error: invalid status: parked" >&2; exit 1; fi
+        cat "$FAKE_DIR/parked.json" ;;
+    *) echo "fake bd: call not modelled: $*" >&2; exit 64 ;;
+esac
+FAKE_BD
+chmod +x "$FAKE/bd"
+output=$(env -u BD_PRECREATE_CORPUS FAKE_DIR="$FAKE" PATH="$FAKE:$PATH" "$CHECK" --title "$DUP_TITLE" --description "$DUP_BODY" 2>&1)
+case "$output" in
+    *"acme-qtqrn"*"<-- parked: nobody took it. Take it: bd-park --take acme-qtqrn"*)
+        ok "a parked twin is found, and the line says how to take it" ;;
+    *) bad "a parked twin is found, and the line says how to take it" "$output" ;;
+esac
+case "$output" in
+    *"A parked bead is open again within a day of a comment on it"*) ok "and how to add to it instead" ;;
+    *) bad "and how to add to it instead" "$output" ;;
+esac
+output=$(env -u BD_PRECREATE_CORPUS FAKE_DIR="$FAKE" FAKE_NO_PARKED=1 PATH="$FAKE:$PATH" "$CHECK" --title "$DUP_TITLE" --description "$DUP_BODY" 2>&1)
+case "$output" in
+    *"acme-qtqrn"*) bad "a tracker with no parked status reads as no parked beads" "$output" ;;
+    *"acme-9ejqm"*) ok "a tracker with no parked status still checks the open beads" ;;
+    *) bad "a tracker with no parked status still checks the open beads" "$output" ;;
+esac
+rm -rf "$FAKE"
+
 echo
 echo "beads-precreate-guard hook"
 
@@ -147,6 +182,54 @@ else
 
     got=$(decision 'bd create "unterminated quote')
     if [ "$got" = "allow" ]; then ok "fails open on an unbalanced quote"; else bad "fails open on an unbalanced quote" "got $got"; fi
+
+    # The filing rule: said beside a bd create that files a
+    # bead nobody has taken, and only then. It never blocks.
+    # said <command> -> "said" when the hook passes the rule on, else "quiet".
+    raw() {
+        printf '%s' "$1" \
+          | python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.stdin.read()}}))' \
+          | BEADS_DIR="$SCRIPT_DIR/../.beads" BD_PRECREATE_CORPUS="$BD_PRECREATE_CORPUS" python3 "$HOOK" 2>/dev/null
+    }
+    said() { raw "$1" | grep -q 'stays open only when it has an owner' && echo said || echo quiet; }
+    told() { # told <expected> <label> <command>
+        got=$(said "$3")
+        if [ "$got" = "$1" ]; then ok "$2"; else bad "$2" "expected $1, got $got"; fi
+    }
+    NEW='"Web dashboard hero shows the wrong project count on mobile Safari"'
+
+    told said "says the filing rule beside a bead filed with no owner" "bd create $NEW -p 3"
+    told said "says it for a child bead too" "bd create $NEW -p 2 --parent acme-qtqrn"
+    told said "says it when the duplicate check was acknowledged" "BD_DUP_ACK=1 bd create \"$DUP_TITLE\" -d \"$DUP_BODY\""
+    told quiet "is quiet when the bead has an assignee" "bd create $NEW -p 3 -a someone"
+    told quiet "and with --assignee=" "bd create $NEW --assignee=someone"
+    told quiet "is quiet for P1" "bd create $NEW -p 1"
+    told quiet "and for P0 written as P0" "bd create $NEW --priority P0"
+    told quiet "and for --priority=0" "bd create $NEW --priority=0"
+    told quiet "is quiet for an epic" "bd create $NEW -t epic"
+    told quiet "and for a decision" "bd create $NEW --type=decision"
+    told quiet "is quiet when the bead is deferred to a date" "bd create $NEW -p 3 --defer 2026-12-20"
+    told quiet "is quiet when the same command claims it" "id=\$(bd create $NEW --silent) && bd update \"\$id\" --claim"
+    told quiet "is quiet on a denied duplicate" "bd create \"$DUP_TITLE\" -p 2 -t bug -d \"$DUP_BODY\""
+    told quiet "is quiet for bd comment that mentions bd create" "bd comment acme-qtqrn \"we should bd create a follow-up -p 3\""
+    told quiet "is quiet for other bd subcommands" "bd update acme-qtqrn --status=in_progress"
+    told quiet "is quiet for an unrelated command" 'ls -la && echo done'
+    told said "a priority flag on a later command does not silence it" "bd create $NEW -p 3 && bd update acme-qtqrn -p 1"
+
+    out=$(raw "bd create $NEW -p 3")
+    shape=$(printf '%s' "$out" | python3 -c 'import json,sys
+d = json.load(sys.stdin)["hookSpecificOutput"]
+print(d["hookEventName"], "permissionDecision" in d, sorted(d))' 2>/dev/null)
+    if [ "$shape" = "PreToolUse False ['additionalContext', 'hookEventName']" ]; then
+        ok "the rule is passed as context, with no decision on the command"
+    else
+        bad "the rule is passed as context, with no decision on the command" "got: $shape"
+    fi
+    case "$out" in
+        *'bd update <id> --claim'*'bd-park --take <id>'*) ok "it names the claim and the way back" ;;
+        *) bad "it names the claim and the way back" "got: $out" ;;
+    esac
+    if [ "$(decision "bd create $NEW -p 3")" = "allow" ]; then ok "and the bead is still filed"; else bad "and the bead is still filed" "denied"; fi
 fi
 
 echo

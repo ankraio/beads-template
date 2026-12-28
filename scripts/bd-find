@@ -1,0 +1,424 @@
+#!/usr/bin/env -S python3 -I
+"""bd-find: search every bead for what the tracker already knows.
+
+    bd-find <word> [<word> ...] [--status S] [--limit N] [--json] [--refresh]
+
+Why it exists. Before an agent relies on a cause, a mechanism
+or a statement about what exists, the tracker often already holds the answer:
+a bead that found the same thing, a correction, a close reason saying the
+premise was wrong. `bd search` finds little of it. It matches the title and the
+id only, takes several words as one phrase, and leaves closed beads out unless
+asked. So a bead that says the same thing in other words, a finding that lives
+in a description or a comment, and every closed bead with its reason stay
+invisible, and a wrong cause gets learned again, or a corrected bead is read
+without its correction.
+
+bd-find matches every word anywhere in the bead: its id, title, description,
+notes, design, close reason and comments, case-insensitive, as substrings
+("fork" finds "forked", an id finds the bead and every bead that names it).
+Every word must be somewhere in the bead, not necessarily in one field, and
+quoting changes nothing: "a b" is the words a and b. It looks in every status,
+closed and parked included, unless --status narrows it (a status name,
+"active" for everything not closed, or "all", the default). Id and title
+matches rank first, then the close reason, then the description, notes and
+design, then comments; the newest activity breaks a tie.
+
+For each bead it shows the status, the priority, how long ago it was filed or
+closed, where the words matched, the close reason of a closed bead, the newest
+`Now known` line of a corrected one (bd-correct), and the comment that matched
+when only a comment did. Read one in full with bd-brief <id>.
+
+Speed. A WHERE ... LIKE over the text columns runs into bd's 10 s per-read
+timeout on the live tracker, and over the comments it never finishes. So
+bd-find keeps a local cache (BD_FIND_CACHE, default ~/.cache/bd-find/, the
+directory mode 700, the file 600). It reads the whole tracker once, then only
+the beads and comments changed since its last run, and reads everything again
+after BD_FIND_FULL_DAYS (7) or with --refresh. On 2026-12-01 (about 20,000 beads) the
+whole read took 5 s and wrote 108 MB, and a later search took about 2.5 s, most
+of it loading the cache. The beads it shows are read again live by id, so their
+status, close reason and correction are current; one that no longer exists is
+dropped.
+
+Exit: 0 found, 3 nothing found, 1 bd failed with no cache to fall back on,
+2 usage. Never writes to the tracker.
+"""
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import bd_head as head  # noqa: E402
+
+CACHE_VERSION = 1
+ISSUES_SQL = ("select id, status, priority, issue_type, title, description, notes, design, "
+              "close_reason, created_at, updated_at, closed_at from issues")
+COMMENTS_SQL = "select id, issue_id, created_at, text from comments"
+NOW_SQL = "select utc_timestamp() u"
+LIVE_SQL = ("select id, status, priority, title, description, close_reason, created_at, "
+            "updated_at, closed_at from issues where id in ({ids})")
+# A delta reads from a little before the last refresh: a write committed while
+# that refresh ran can carry a timestamp from before it.
+DELTA_MARGIN = datetime.timedelta(hours=2)
+SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+TEXT_FIELDS = ("id", "title", "close_reason", "description", "notes", "design")
+WEIGHT = {"id": 8, "title": 8, "close_reason": 4, "description": 3, "notes": 3, "design": 3}
+FIELD_ORDER = TEXT_FIELDS + ("comments",)
+COMMENT_WEIGHT = 1
+STATUS_ORDER = ["open", "in_progress", "in_review", "blocked", "deferred", "parked", "closed"]
+
+
+def usage(message):
+    sys.stderr.write(f"bd-find: {message}\n")
+    sys.stderr.write("usage: bd-find <word> [<word> ...] [--status S] [--limit N] [--json] [--refresh]\n")
+    sys.exit(2)
+
+
+def parse(argv):
+    words, status, limit, as_json, refresh = [], "all", 15, False, False
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-h", "--help"):
+            sys.stdout.write(__doc__)
+            sys.exit(0)
+        if arg in ("--status", "--limit"):
+            if index + 1 >= len(argv):
+                usage(f"{arg} needs a value")
+            value = argv[index + 1]
+            if arg == "--status":
+                status = value
+            else:
+                if not value.isdigit() or not 1 <= int(value) <= 200:
+                    usage("--limit is a number from 1 to 200")
+                limit = int(value)
+            index += 2
+            continue
+        if arg == "--json":
+            as_json = True
+        elif arg == "--refresh":
+            refresh = True
+        elif arg.startswith("--"):
+            usage(f"unknown option {arg}")
+        else:
+            words.extend(word.lower() for word in arg.split())
+        index += 1
+    words = [word for word in dict.fromkeys(words) if word]
+    if not words:
+        usage("give at least one word to look for")
+    return words, status, limit, as_json, refresh
+
+
+def tracker_dir():
+    """The tracker bd will read: BEADS_DIR, else the nearest .beads above here, as bd finds it."""
+    if os.environ.get("BEADS_DIR"):
+        return os.path.realpath(os.environ["BEADS_DIR"])
+    here = os.path.realpath(os.getcwd())
+    while True:
+        if os.path.isdir(os.path.join(here, ".beads")):
+            return os.path.realpath(os.path.join(here, ".beads"))
+        parent = os.path.dirname(here)
+        if parent == here:
+            return os.path.realpath(os.getcwd())
+        here = parent
+
+
+def cache_path():
+    """One cache per tracker, so every directory that reaches the same tracker shares it."""
+    explicit = os.environ.get("BD_FIND_CACHE")
+    if explicit:
+        return explicit
+    key = hashlib.sha256(tracker_dir().encode()).hexdigest()[:12]
+    return os.path.join(os.path.expanduser("~/.cache/bd-find"), f"{key}.json")
+
+
+def load_cache(path):
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+        return None
+    if not isinstance(data.get("issues"), dict) or not isinstance(data.get("comments"), dict):
+        return None
+    return data
+
+
+def save_cache(path, data):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".bd-find-")
+    try:
+        with os.fdopen(handle, "w") as out:
+            json.dump(data, out, separators=(",", ":"))
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+
+def sql(query):
+    rows = head._json(["sql", query])
+    if not isinstance(rows, list):
+        raise head.BdError("bd sql did not return rows")
+    return rows
+
+
+def instant(text):
+    """A bd timestamp as a naive UTC datetime, or None."""
+    if not text:
+        return None
+    try:
+        value = datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return value.replace(microsecond=0)
+
+
+def literal(moment):
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def issue_row(row):
+    return {key: row.get(key) for key in (
+        "status", "priority", "issue_type", "title", "description", "notes", "design",
+        "close_reason", "created_at", "updated_at", "closed_at")}
+
+
+def refresh(cache, force):
+    """The cache brought up to date: (cache, how). Raises BdError when bd fails."""
+    now_rows = sql(NOW_SQL)
+    now = instant(now_rows[0].get("u")) if now_rows else None
+    if now is None:
+        raise head.BdError("bd sql did not say what time it is")
+    try:
+        full_days = int(os.environ.get("BD_FIND_FULL_DAYS", "7"))
+    except ValueError:
+        full_days = 7
+    full_at = instant(cache.get("full_at")) if cache else None
+    as_of = instant(cache.get("as_of")) if cache else None
+    if force or cache is None or full_at is None or as_of is None \
+            or now - full_at >= datetime.timedelta(days=full_days):
+        sys.stderr.write("bd-find: reading the whole tracker into the search cache (once a week)\n")
+        issues = {row["id"]: issue_row(row) for row in sql(ISSUES_SQL) if row.get("id")}
+        comments = {str(row["id"]): [row.get("issue_id"), row.get("created_at"), row.get("text") or ""]
+                    for row in sql(COMMENTS_SQL) if row.get("id") is not None}
+        return {"version": CACHE_VERSION, "full_at": literal(now), "as_of": literal(now),
+                "issues": issues, "comments": comments}, "full"
+    since = literal(as_of - DELTA_MARGIN)
+    # Both reads come before either is applied, so a refresh that fails half
+    # way leaves the cache exactly as it was rather than half new.
+    issue_rows = sql(f"{ISSUES_SQL} where updated_at >= '{since}'")
+    comment_rows = sql(f"{COMMENTS_SQL} where created_at >= '{since}'")
+    for row in issue_rows:
+        if row.get("id"):
+            cache["issues"][row["id"]] = issue_row(row)
+    for row in comment_rows:
+        if row.get("id") is not None:
+            cache["comments"][str(row["id"])] = [row.get("issue_id"), row.get("created_at"), row.get("text") or ""]
+    cache["as_of"] = literal(now)
+    return cache, "delta"
+
+
+def status_matches(status, wanted):
+    if wanted == "all":
+        return True
+    if wanted == "active":
+        return status != "closed"
+    return status == wanted
+
+
+def snippet(text, words, width=160):
+    flat = " ".join((text or "").split())
+    low = flat.lower()
+    hits = [low.find(word) for word in words if low.find(word) >= 0]
+    start = max(0, min(hits) - 40) if hits else 0
+    piece = flat[start:start + width]
+    return ("..." if start else "") + piece + ("..." if start + width < len(flat) else "")
+
+
+def search(cache, words, wanted):
+    by_issue = {}
+    for issue_id, created, text in cache["comments"].values():
+        by_issue.setdefault(issue_id, []).append((created or "", text))
+    found = []
+    for issue_id, row in cache["issues"].items():
+        if not status_matches(row.get("status"), wanted):
+            continue
+        low = {field: (row.get(field) or "").lower() for field in TEXT_FIELDS if field != "id"}
+        low["id"] = issue_id.lower()
+        comments = None
+        score = 0
+        matched = []
+        comment_hit = None
+        for word in words:
+            best = 0
+            for field in TEXT_FIELDS:
+                if word in low[field]:
+                    best = max(best, WEIGHT[field])
+                    if field not in matched:
+                        matched.append(field)
+            if best == 0:
+                if comments is None:
+                    comments = sorted(by_issue.get(issue_id, []), reverse=True)
+                for created, text in comments:
+                    if word in text.lower():
+                        best = COMMENT_WEIGHT
+                        if "comments" not in matched:
+                            matched.append("comments")
+                        if comment_hit is None:
+                            comment_hit = (created, text)
+                        break
+            if best == 0:
+                break
+            score += best
+        else:
+            matched.sort(key=FIELD_ORDER.index)
+            found.append({**row, "id": issue_id, "score": score, "matched": matched,
+                          "comment": comment_hit})
+    found.sort(key=lambda bead: (-bead["score"], -updated_seconds(bead), bead["id"]))
+    return found
+
+
+def updated_seconds(bead):
+    moment = instant(bead.get("updated_at"))
+    return moment.replace(tzinfo=datetime.timezone.utc).timestamp() if moment else 0.0
+
+
+def read_live(beads):
+    """The shown beads read again by id: (beads, live, gone).
+
+    live is False when the read failed, and the cached beads stand. gone counts
+    the beads the tracker no longer has, which are left out. An id that cannot
+    go into SQL as it is never does, and that bead keeps its cached copy.
+    """
+    ids = [bead["id"] for bead in beads if SAFE_ID.match(bead["id"])]
+    if not ids:
+        return beads, True, 0
+    query = LIVE_SQL.format(ids=", ".join(f"'{bead_id}'" for bead_id in ids))
+    try:
+        rows = {row["id"]: row for row in sql(query) if row.get("id")}
+    except head.BdError:
+        return beads, False, 0
+    asked = set(ids)
+    current, gone = [], 0
+    for bead in beads:
+        if bead["id"] not in asked:
+            current.append(bead)
+            continue
+        row = rows.get(bead["id"])
+        if row is None:
+            gone += 1
+            continue
+        current.append({**bead, **{key: row.get(key) for key in (
+            "status", "priority", "title", "description", "close_reason",
+            "created_at", "updated_at", "closed_at")}})
+    return current, True, gone
+
+
+def first_line(text, width=200):
+    line = " ".join((text or "").strip().split("\n", 1)[0].split())
+    return line if len(line) <= width else line[:width - 3] + "..."
+
+
+def ago(stamp, today):
+    days = head.days_between(stamp or "", today)
+    if days is None:
+        return "?"
+    return "today" if days <= 0 else f"{days}d ago"
+
+
+def describe(bead, words, today):
+    corrections, _ = head.split_head(bead.get("description"))
+    when = f"filed {ago(bead.get('created_at'), today)}"
+    if bead.get("status") == "closed" and bead.get("closed_at"):
+        when += f", closed {ago(bead.get('closed_at'), today)}"
+    priority = bead.get("priority")
+    lines = [f"{bead['id']}  {bead.get('status')}  P{priority if priority is not None else '?'}  {when}",
+             f"  {first_line(bead.get('title'), 160)}"]
+    if corrections:
+        date, text = max(corrections)
+        lines.append(f"  Now known ({date}): {first_line(text)}")
+    if bead.get("status") == "closed":
+        reason = first_line(bead.get("close_reason"))
+        lines.append(f"  closed: {reason}" if reason else "  closed with no reason given")
+    lines.append(f"  matched in: {', '.join(bead['matched'])}")
+    if bead.get("comment") and bead["matched"] == ["comments"]:
+        created, text = bead["comment"]
+        lines.append(f"  comment {str(created)[:10]}: {snippet(text, words)}")
+    return lines
+
+
+def main(argv):
+    words, wanted, limit, as_json, force = parse(argv)
+    path = cache_path()
+    cache = load_cache(path)
+    note = ""
+    try:
+        cache, _ = refresh(cache, force)
+        save_cache(path, cache)
+    except head.BdError as error:
+        if cache is None:
+            sys.stderr.write(f"bd-find: {error}, and there is no search cache to fall back on\n")
+            return 1
+        note = f"bd could not be read ({error}); this is the cache as of {cache.get('as_of')} UTC"
+    found = search(cache, words, wanted)
+    shown, live, gone = read_live(found[:limit])
+    if not live and not note:
+        note = "the live read of these beads failed; status and text are from the cache"
+    if gone:
+        left = ("1 bead the cache still held no longer exists in the tracker and is left out" if gone == 1
+                else f"{gone} beads the cache still held no longer exist in the tracker and are left out")
+        note = "; ".join(part for part in (note, left) if part)
+    counts = {}
+    for bead in found:
+        counts[bead.get("status")] = counts.get(bead.get("status"), 0) + 1
+    if as_json:
+        json.dump({"words": words, "status": wanted, "count": len(found), "by_status": counts,
+                   "as_of": cache.get("as_of"), "live": live and not note.startswith("bd could not"),
+                   "gone": gone, "note": note or None,
+                   "results": [{
+                       "id": bead["id"], "status": bead.get("status"), "priority": bead.get("priority"),
+                       "title": bead.get("title"), "score": bead["score"], "matched": bead["matched"],
+                       "created_at": bead.get("created_at"), "updated_at": bead.get("updated_at"),
+                       "closed_at": bead.get("closed_at"), "close_reason": bead.get("close_reason"),
+                       "now_known": [{"date": date, "text": text}
+                                     for date, text in head.split_head(bead.get("description"))[0]],
+                       "comment": ({"created_at": bead["comment"][0], "text": bead["comment"][1]}
+                                   if bead.get("comment") else None)}
+                       for bead in shown]}, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+        return 0 if shown else 3
+    quoted = ", ".join(words)
+    if not shown:
+        scope = "" if wanted == "all" else f" with status {wanted}"
+        print(f"bd-find: no bead{scope} holds every one of: {quoted}. Fewer or shorter words find more.")
+        if note:
+            print(f"Note: {note}.")
+        return 3
+    breakdown = ", ".join(f"{counts[status]} {status}"
+                          for status in sorted(counts, key=lambda s: (STATUS_ORDER.index(s)
+                                                                      if s in STATUS_ORDER else 99, s)))
+    more = f"; the best {len(shown)} below" if len(found) > len(shown) else ""
+    beads = "1 bead holds" if len(found) == 1 else f"{len(found)} beads hold"
+    print(f"bd-find: {beads} every one of: {quoted} ({breakdown}){more}. A bead is what its "
+          "author believed when it was filed: read one with bd-brief <id> before relying on it.")
+    if note:
+        print(f"Note: {note}.")
+    today = head.today()
+    for bead in shown:
+        print()
+        print("\n".join(describe(bead, words, today)))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

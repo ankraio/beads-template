@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/bd-correct, with a fake bd on PATH. No tracker, no
+# network.
+#
+# What they pin, in order of what would hurt most if it broke:
+#   1. it never loses a bead's text: everything below the new line is the old
+#      description byte for byte, a description that reads back differently is
+#      put back, and the previous text is saved to a file before any write
+#   2. the correction lands where it is read: a dated line at the very top,
+#      newest first, the title changed when asked, the old title kept in a
+#      comment
+#   3. a failed write is never reported as done, and a refused input writes
+#      nothing
+#   4. --holds and --queue agree with bd-brief about which beads still need a
+#      look
+#
+# Run: scripts/test-bd-correct
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+CORRECT="$SCRIPT_DIR/bd-correct"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+mkdir -p "$TMP/bin"
+cp "$SCRIPT_DIR/testdata/fake-bd-head" "$TMP/bin/bd"
+chmod +x "$TMP/bin/bd"
+export BD_BIN="$TMP/bin/bd" FAKE_BD_DB="$TMP/db.json" FAKE_BD_CALLS="$TMP/calls.log"
+export BD_HEAD_TODAY=2026-11-30 BD_CORRECT_BACKUP_DIR="$TMP/copies"
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+is() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "wanted [$2] got [$3]"; }
+has() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "missing: $2" ;; esac; }
+field() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.stdout.write(d["issues"][sys.argv[2]][sys.argv[3]])' "$FAKE_BD_DB" "$1" "$2"; }
+comment_count() { python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["comments"].get(sys.argv[2], [])))' "$FAKE_BD_DB" "$1"; }
+last_comment() { python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["comments"][sys.argv[2]][-1]["text"])' "$FAKE_BD_DB" "$1"; }
+writes() { grep -cE '^(update|comment) ' "$FAKE_BD_CALLS" 2>/dev/null || true; }
+
+ORIGINAL='Line one of the ORIGINAL description.
+
+  indented line, "quotes", $dollar, `ticks`, a tab	here, and åäö.
+Last line with a trailing newline.
+'
+seed() {
+    : >"$FAKE_BD_CALLS"
+    ORIGINAL="$ORIGINAL" python3 - "$FAKE_BD_DB" <<'SEED'
+import json, os, sys
+json.dump({"issues": {
+    "acme-a": {"title": "Browser updates break the nightly export", "status": "open", "priority": 2,
+                "issue_type": "bug", "created_at": "2026-08-31T09:00:00Z", "updated_at": "2026-08-31T09:00:00Z",
+                "description": os.environ["ORIGINAL"]},
+    "acme-empty": {"title": "A bead with no description", "status": "open", "priority": 2, "issue_type": "task",
+                    "created_at": "2026-08-31T09:00:00Z", "updated_at": "2026-08-31T09:00:00Z", "description": ""},
+}, "comments": {"acme-a": [{"author": "agent", "created_at": "2026-11-03T10:00:00Z",
+                              "text": "the original diagnosis was wrong, it is the full disk"}]}},
+          open(sys.argv[1], "w"))
+SEED
+}
+
+LINE='The cause is one full disk, not browser updates.'
+
+echo "a correction"
+seed
+out=$("$CORRECT" acme-a "$LINE" --title "The nightly export fails when the disk is full" --evidence "three exports failed at once" 2>&1); rc=$?
+is "exit 0" 0 "$rc"
+got=$(field acme-a description; printf x); got=${got%x}
+want="Now known (2026-11-30): $LINE
+
+$ORIGINAL"
+is "the dated line is at the top and the rest is byte for byte the original" "$want" "$got"
+is "the title is changed" "The nightly export fails when the disk is full" "$(field acme-a title)"
+is "one comment was added" 2 "$(comment_count acme-a)"
+c=$(last_comment acme-a)
+has "the comment starts with the correction" "CORRECTION 2026-11-30: $LINE" "$c"
+has "the comment keeps the old title" 'Title was: "Browser updates break the nightly export"' "$c"
+has "the comment carries the evidence" "Evidence: three exports failed at once" "$c"
+has "the comment is recognisable as bd-correct's own" "bd-correct: this line is now at the top" "$c"
+copies=$(ls "$TMP/copies" | wc -l | tr -d ' ')
+is "the previous text was saved to a file first" 1 "$copies"
+saved=$(python3 -c 'import json,sys,glob; print(json.load(open(glob.glob(sys.argv[1]+"/acme-a-*.json")[0]))["title"])' "$TMP/copies")
+is "the saved copy holds the old title" "Browser updates break the nightly export" "$saved"
+
+echo "a second correction, and a repeat"
+out=$("$CORRECT" acme-a "$LINE" 2>&1); rc=$?
+is "the same line again exits 0" 0 "$rc"
+has "and says there is nothing to do" "Nothing to do" "$out"
+is "and adds no comment" 2 "$(comment_count acme-a)"
+BD_HEAD_TODAY=2026-12-02 "$CORRECT" acme-a "The disk was replaced on 2026-12-01 and the failures stopped." >/dev/null 2>&1; rc=$?
+is "a newer correction exits 0" 0 "$rc"
+got=$(field acme-a description; printf x); got=${got%x}
+want="Now known (2026-12-02): The disk was replaced on 2026-12-01 and the failures stopped.
+Now known (2026-11-30): $LINE
+
+$ORIGINAL"
+is "the newer line goes above the older one, original still intact" "$want" "$got"
+is "the title is left alone when --title is not given" "The nightly export fails when the disk is full" "$(field acme-a title)"
+
+echo "an empty description"
+seed
+"$CORRECT" acme-empty "$LINE" >/dev/null 2>&1; rc=$?
+is "exit 0" 0 "$rc"
+is "the line becomes the description" "Now known (2026-11-30): $LINE" "$(field acme-empty description)"
+
+echo "a dry run"
+seed
+out=$("$CORRECT" acme-a "$LINE" --title "A new title for the dry run" --dry-run 2>&1); rc=$?
+is "exit 0" 0 "$rc"
+has "it shows the line" "Now known (2026-11-30): $LINE" "$out"
+has "it shows both titles" "title was:  Browser updates break the nightly export" "$out"
+is "it writes nothing" 0 "$(writes)"
+
+echo "input it refuses"
+seed
+"$CORRECT" acme-a "too short" >/dev/null 2>&1; rc=$?
+is "a line under 15 characters is a usage error" 2 "$rc"
+long=$(printf 'x%.0s' $(seq 1 700))
+out=$("$CORRECT" acme-a "$long" 2>&1); rc=$?
+is "a line over 600 characters is a usage error" 2 "$rc"
+has "and says where the detail goes" "--evidence" "$out"
+"$CORRECT" acme-a "Now known (2026-11-30): the prefix typed by hand as well" >/dev/null 2>&1; rc=$?
+is "a typed prefix is refused, so it cannot be doubled" 2 "$rc"
+"$CORRECT" acme-a >/dev/null 2>&1; rc=$?
+is "no line is a usage error" 2 "$rc"
+BD_CORRECT_MAX_BYTES=50 "$CORRECT" acme-a "$LINE" >/dev/null 2>&1; rc=$?
+is "a description over the size guard is refused" 2 "$rc"
+is "none of them wrote anything" 0 "$(writes)"
+"$CORRECT" acme-nope "$LINE" >/dev/null 2>&1; rc=$?
+is "an unknown bead exits 1" 1 "$rc"
+
+echo "writes that fail"
+seed
+out=$(FAKE_BD_FAIL=update "$CORRECT" acme-a "$LINE" 2>&1); rc=$?
+is "a failed update exits 1" 1 "$rc"
+has "and says nothing was changed" "nothing was changed" "$out"
+got=$(field acme-a description; printf x); got=${got%x}
+is "the description is untouched" "$ORIGINAL" "$got"
+is "no comment claims a correction that did not happen" 1 "$(comment_count acme-a)"
+
+seed
+out=$(FAKE_BD_TRUNCATE=first "$CORRECT" acme-a "$LINE" --title "A title that must be rolled back" 2>&1); rc=$?
+is "a description that reads back differently exits 3" 3 "$rc"
+has "and says the original was put back" "the original" "$out"
+got=$(field acme-a description; printf x); got=${got%x}
+is "the original description is back, byte for byte" "$ORIGINAL" "$got"
+is "the original title is back" "Browser updates break the nightly export" "$(field acme-a title)"
+is "no comment claims the correction" 1 "$(comment_count acme-a)"
+
+seed
+out=$(FAKE_BD_TRUNCATE=always "$CORRECT" acme-a "$LINE" 2>&1); rc=$?
+is "a description that cannot be put back exits 3" 3 "$rc"
+has "and says to restore by hand" "Restore it by hand from" "$out"
+copy=$(printf '%s' "$out" | sed -n 's/.*Restore it by hand from //p')
+saved=$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["description"])' "$copy"; printf x); saved=${saved%x}
+is "and the named file holds the original, byte for byte" "$ORIGINAL" "$saved"
+
+seed
+out=$(FAKE_BD_FAIL=comment "$CORRECT" acme-a "$LINE" 2>&1); rc=$?
+is "a failed comment after the update exits 4" 4 "$rc"
+has "and prints the comment to add by hand" "CORRECTION 2026-11-30: $LINE" "$out"
+has "the top was still updated" "Now known (2026-11-30)" "$(field acme-a description)"
+
+echo "the top still holds"
+seed
+out=$("$CORRECT" acme-a --holds "the 11-03 comment corrects an earlier comment, not the title" 2>&1); rc=$?
+is "exit 0" 0 "$rc"
+has "the stamp is a head-check comment" "head-check 2026-11-30: the title and description still hold. the 11-03 comment" "$(last_comment acme-a)"
+got=$(field acme-a description; printf x); got=${got%x}
+is "the description is untouched" "$ORIGINAL" "$got"
+"$CORRECT" acme-a --holds "short" >/dev/null 2>&1; rc=$?
+is "a reason is required" 2 "$rc"
+
+echo "the queue"
+cat >"$TMP/issues.jsonl" <<'JSONL'
+{"_type":"issue","id":"acme-open1","title":"needs a look","status":"open","priority":2,"updated_at":"2026-09-01T00:00:00Z","description":"as filed","comments":[{"created_at":"2026-11-03T10:00:00Z","text":"the original diagnosis was wrong"}]}
+{"_type":"issue","id":"acme-p0","title":"a P0 that needs a look","status":"in_progress","priority":0,"updated_at":"2026-08-01T00:00:00Z","description":"as filed","comments":[{"created_at":"2026-10-01T10:00:00Z","text":"that was a red herring"}]}
+{"_type":"issue","id":"acme-newer","title":"needs a look, more recent","status":"open","priority":3,"updated_at":"2026-09-01T00:00:00Z","description":"as filed","comments":[{"created_at":"2026-11-20T10:00:00Z","text":"could not reproduce on main"}]}
+{"_type":"issue","id":"acme-fixed","title":"top corrected after the comment","status":"open","priority":2,"updated_at":"2026-11-21T00:00:00Z","description":"Now known (2026-11-21): fixed top.\n\nas filed","comments":[{"created_at":"2026-11-03T10:00:00Z","text":"the original diagnosis was wrong"}]}
+{"_type":"issue","id":"acme-again","title":"corrected, then corrected again in the log only","status":"open","priority":2,"updated_at":"2026-11-25T00:00:00Z","description":"Now known (2026-11-21): fixed top.\n\nas filed","comments":[{"created_at":"2026-11-25T10:00:00Z","text":"my earlier claim was wrong too"}]}
+{"_type":"issue","id":"acme-held","title":"checked and holds","status":"open","priority":2,"updated_at":"2026-09-01T00:00:00Z","description":"as filed","comments":[{"created_at":"2026-11-03T10:00:00Z","text":"the original diagnosis was wrong"},{"created_at":"2026-11-04T10:00:00Z","text":"head-check 2026-11-04: the title and description still hold. read it"}]}
+{"_type":"issue","id":"acme-closed","title":"closed","status":"closed","priority":2,"updated_at":"2026-09-01T00:00:00Z","description":"as filed","comments":[{"created_at":"2026-11-03T10:00:00Z","text":"the original diagnosis was wrong"}]}
+{"_type":"issue","id":"acme-clean","title":"no correction","status":"open","priority":2,"updated_at":"2026-09-01T00:00:00Z","description":"as filed","comments":[{"created_at":"2026-11-03T10:00:00Z","text":"PR: https://github.com/acme/api/pull/1"}]}
+{"_type":"memory","key":"k","value":"the original diagnosis was wrong"}
+JSONL
+ids=$("$CORRECT" --queue --jsonl "$TMP/issues.jsonl" --ids-only 2>/dev/null | tr '\n' ' ')
+is "P0 first, then the most recently active; corrected, held, closed and clean beads are left out" "acme-p0 acme-again acme-newer acme-open1 " "$ids"
+ids=$("$CORRECT" --queue --jsonl "$TMP/issues.jsonl" --ids-only --limit 2 2>/dev/null | tr '\n' ' ')
+is "--limit cuts the list" "acme-p0 acme-again " "$ids"
+out=$("$CORRECT" --queue --jsonl "$TMP/issues.jsonl" 2>&1)
+has "the full listing carries priority, status, count, day and title" "acme-open1	P2	open	1	2026-11-03	needs a look" "$out"
+has "and a count" "4 bead(s) with a correction" "$out"
+printf 'not json\n' >"$TMP/bad.jsonl"
+"$CORRECT" --queue --jsonl "$TMP/bad.jsonl" >/dev/null 2>&1; rc=$?
+is "an export that is not JSON lists nothing and exits 1" 1 "$rc"
+"$CORRECT" --queue --jsonl "$TMP/absent.jsonl" >/dev/null 2>&1; rc=$?
+is "a missing export exits 1" 1 "$rc"
+
+echo "the fixes that relied on it"
+# bd-sweep-merged leaves "Relied-on: <ids>" on a bead it closes, copied from the
+# delivering pull request. When a bead's top is corrected, the fixes that took
+# their cause from it are named, so they can be checked again.
+seed_relied() {
+    seed
+    python3 - "$FAKE_BD_DB" <<'SEED'
+import json, sys
+db = json.load(open(sys.argv[1]))
+def record(ids):
+    return {"author": "sweep", "created_at": "2026-11-20T10:00:00Z",
+            "text": f"Relied-on: {ids}\nRecorded by bd-sweep-merged from https://github.com/acme/api/pull/1: the beads this work took a cause from."}
+db["comments"]["acme-fix1"] = [record("acme-a, acme-other")]
+db["comments"]["acme-fix2"] = [record("acme-ab, acme-a.1")]
+db["comments"]["acme-fix3"] = [record("acme-zzz,acme-a")]
+db["comments"]["acme-fix4"] = [{"author": "agent", "created_at": "2026-11-20T10:00:00Z",
+                                 "text": "We relied on acme-a here.\nRelied-on: acme-a"}]
+json.dump(db, open(sys.argv[1], "w"))
+SEED
+}
+seed_relied
+out=$("$CORRECT" acme-a "$LINE" 2>&1); rc=$?
+is "exit 0" 0 "$rc"
+has "the fixes that took a cause from the bead are named" "2 beads took a cause from this one: acme-fix1, acme-fix3. Check whether each fix still holds." "$out"
+case "$out" in *acme-fix2*) fail "a bead that relied on acme-ab or acme-a.1 is not counted for acme-a" "$out" ;; *) pass "a bead that relied on acme-ab or acme-a.1 is not counted for acme-a" ;; esac
+case "$out" in *acme-fix4*) fail "a comment that only mentions relying on it is not a record" "$out" ;; *) pass "a comment that only mentions relying on it is not a record" ;; esac
+seed
+out=$("$CORRECT" acme-a "$LINE" 2>&1)
+case "$out" in *"took a cause from"*) fail "a bead nothing relied on says nothing about it" "$out" ;; *) pass "a bead nothing relied on says nothing about it" ;; esac
+seed_relied
+out=$(FAKE_BD_FAIL=sql "$CORRECT" acme-a "$LINE" 2>&1); rc=$?
+is "a tracker that cannot answer the question does not fail the correction" 0 "$rc"
+has "it says the list could not be read" "Could not read which fixes relied on this bead" "$out"
+has "and the top is corrected all the same" "Now known (2026-11-30): $LINE" "$(field acme-a description)"
+seed_relied
+out=$("$CORRECT" acme-a --holds "checked on origin/main, the cause is as filed" 2>&1)
+case "$out" in *"took a cause from"*) fail "--holds does not list them" "$out" ;; *) pass "--holds does not list them" ;; esac
+is "and asks the tracker nothing extra" 0 "$(grep -c '^sql ' "$FAKE_BD_CALLS" || true)"
+
+echo
+if [ "$FAILED" = 0 ]; then echo "test-bd-correct: all passed"; else echo "test-bd-correct: $FAILED FAILED"; exit 1; fi

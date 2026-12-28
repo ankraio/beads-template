@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""A fake `bd` for scripts/test-bd-find: answers the `bd sql ... --json` reads
+bd-find makes, from a fixture file, and logs each one.
+
+    FAKE_FIND_DB     the fixture: {"issues": [row, ...], "comments": [row, ...]}
+    FAKE_FIND_NOW    what `select utc_timestamp()` answers, e.g. 2026-12-08T10:00:00Z
+    FAKE_FIND_CALLS  one line per call: now | issues-full | issues-delta <since> |
+                     comments-full | comments-delta <since> | live <id,id> | other <argv>
+    FAKE_FIND_FAIL   comma list of call kinds to fail (now, issues, comments, live) or all
+
+It knows only the query shapes bd-find sends and answers anything else with an
+error, so a change to how bd-find reads the tracker fails the tests loudly
+instead of reading an empty answer as "no beads".
+"""
+
+import json
+import os
+import re
+import sys
+
+ISSUES = ("select id, status, priority, issue_type, title, description, notes, design, "
+          "close_reason, created_at, updated_at, closed_at from issues")
+COMMENTS = "select id, issue_id, created_at, text from comments"
+LIVE = re.compile(r"^select id, status, priority, title, description, close_reason, created_at, "
+                  r"updated_at, closed_at from issues where id in \((.*)\)$")
+SINCE = re.compile(r"^ where (updated_at|created_at) >= '([0-9: -]+)'$")
+
+
+def log(line):
+    with open(os.environ["FAKE_FIND_CALLS"], "a") as handle:
+        handle.write(line + "\n")
+
+
+def fail(kind, line):
+    log(line)
+    failing = os.environ.get("FAKE_FIND_FAIL", "")
+    if failing == "all" or kind in failing.split(","):
+        sys.stderr.write(f"Error: fake {kind} read failed\n")
+        sys.exit(1)
+
+
+def stamp(value):
+    """A stored timestamp in the form the SQL comparison uses."""
+    return (value or "").replace("T", " ").replace("Z", "")[:19]
+
+
+def answer(rows):
+    json.dump(rows, sys.stdout)
+    sys.stdout.write("\n")
+    sys.exit(0)
+
+
+def main(argv):
+    if len(argv) != 3 or argv[0] != "sql" or argv[2] != "--json":
+        log("other " + " ".join(argv))
+        sys.stderr.write(f"fake bd: unmodelled call: {argv}\n")
+        sys.exit(2)
+    query = argv[1]
+    with open(os.environ["FAKE_FIND_DB"]) as handle:
+        db = json.load(handle)
+    if query == "select utc_timestamp() u":
+        fail("now", "now")
+        answer([{"u": os.environ["FAKE_FIND_NOW"]}])
+    for kind, base, table, column in (("issues", ISSUES, "issues", "updated_at"),
+                                      ("comments", COMMENTS, "comments", "created_at")):
+        if query == base:
+            fail(kind, f"{kind}-full")
+            answer(db[table])
+        if query.startswith(base):
+            match = SINCE.match(query[len(base):])
+            if match and match.group(1) == column:
+                since = match.group(2)
+                fail(kind, f"{kind}-delta {since}")
+                answer([row for row in db[table] if stamp(row.get(column)) >= since])
+    match = LIVE.match(query)
+    if match:
+        ids = [part.strip().strip("'") for part in match.group(1).split(",")]
+        fail("live", "live " + ",".join(ids))
+        keys = ("id", "status", "priority", "title", "description", "close_reason",
+                "created_at", "updated_at", "closed_at")
+        answer([{key: row.get(key) for key in keys} for row in db["issues"] if row["id"] in ids])
+    log("other sql " + query)
+    sys.stderr.write(f"fake bd: unmodelled query: {query}\n")
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,1118 @@
+#!/usr/bin/env -S python3 -I
+"""bd-park: an open bead nobody took leaves the queue, and stays searchable.
+
+Open is meant to say "someone took this, or will within weeks". In the
+tracker this setup grew in it did not: many more beads were filed each week than
+anyone took, and half of the open ones had not been touched for a month. A
+reader of `bd ready` could not tell work from findings nobody acted on, and the
+health counts reported them as debt at every session start.
+
+So a bead nobody took is PARKED. Parked means not taken. It does not mean
+wrong, and nobody checks a bead before it is parked (decided 2026-11-30).
+`parked` is a custom bd status in the frozen category: out of `bd ready`, out
+of `bd list` and out of the open counts, while `bd search` and `bd show` still
+find it.
+
+Each run:
+  - parks every open bead that is P2 to P4, has no owner, no pull request and
+    no needs-human label, is not an epic or a decision, does not wait on a
+    bead that is still live, and has had no activity for 45 days
+  - parks the same kind of bead 7 days after it was filed, when nobody took
+    it and it is not a child of something being worked (the gate at filing,
+    below)
+  - brings a parked bead back to open when, after it was parked, someone
+    commented on it, gave it an owner, labelled it needs-human or rated it P0
+    or P1
+  - re-rates to P2 every open P0 or P1 bead nobody took for 14 days (the
+    priority clock, below)
+  - leaves one comment on each bead it moves: why, and how to undo it
+
+Activity is a field change or a comment. Two kinds do not count, because they
+are the tracker checking a bead and not someone taking it: a `verified`
+metadata stamp (left by a scheduled check that re-reads old beads, where a team
+runs one), and the comments automation writes (`verify <date>` verdicts, back
+from deferral, and this script's own). Without that exception a check that
+reads a bead again every few weeks would keep every bead it calls valid open
+for ever.
+
+The gate at filing. A new bead stays open only when it has
+an owner, is P0 or P1, or is a child of something being worked: a parent that
+is in progress, in review or has an owner, or that has another child in
+progress or in review. Everything else filed on or after 2026-12-01 is parked
+once it is 7 days old. The plan of 2026-11-30 said "filed parked", and the
+week is deliberate: nine in ten beads that ever close do so within about a
+week of filing, and whoever takes one finds it among the open beads. Parking a
+finding on the day it is filed would end that, or make people pick from the
+parked pool, which puts the beads nobody took for months back in front of
+them. A week keeps the intake and still takes the untaken out: at any filing
+rate, about a sixth of what the 45-day window alone would keep open.
+A bead that came back from parked is not the gate's any more: someone acted
+on it, and the 45-day window applies. Nor is a bead the priority clock
+re-rated: it was filed P0 or P1, so the gate never judged it, and the clock's
+promise is a whole 45-day window at P2. A bead filed before the start date is
+left to the 45-day window too, so switching the gate on moves nothing at once.
+
+The priority clock. P0 and P1 say "this is urgent". When
+most of the beads that say so have no owner and no pull request, a reader of `bd ready` cannot find the urgent work among the urgent-sounding findings nobody
+took. So an open P0 or P1 bead that has no
+owner, no pull request and no needs-human label, is not an epic or a decision,
+does not wait on a live bead, is not a child of something being worked, and
+had no activity for 14 days is re-rated to P2, with a comment that says why
+and how to put it back. Once it is P2 the
+rules above apply to it like any other, and the re-rate counts as activity:
+a bead taken down from P1 gets one whole window at P2 before it is parked.
+Three kinds of bead are not re-rated, because their priority is a person's
+call and lowering it quietly is the wrong default: an incident (label
+`incident`), a security finding (`security`), and a human action (a title
+that starts with HUMAN, or the label `human` or `human-action`: the credential
+rotations and payments only a person can do). For those the run leaves the
+priority alone, lists them in its output and its log, and comments on each one
+that nobody took it and a person decides its priority. The comment keeps it off
+the next runs' list for 14 days. Security findings and human actions rarely
+carry the `incident` label, which is why the rule is wider than incidents.
+
+It is a dry run unless --apply is given. It never closes a bead, and the only
+field it edits is the status (parking) and the priority (the clock).
+
+While it writes, --apply holds the sync hook's lock. Dolt
+does not merge a pull while a write is uncommitted, and every bd write is that
+for a moment: a first live run that
+moved beads for 23 minutes made two pulls fail with "cannot merge with uncommitted changes" and the hook
+called the machine partitioned for 24 minutes. With the lock held, a sync that
+starts meanwhile stands down as it does for another sync, and the next one
+pulls. The rule is the hook's own: a recorded owner that is alive is waited
+for and never robbed, one that is gone is replaced, and a lock with no owner
+recorded is left alone.
+
+Usage:
+  bd-park                       list what would be parked and what would come back
+  bd-park --all                 the same, every bead listed (default: the first 25)
+  bd-park --apply               do it
+  bd-park --apply --limit 3000  park at most 3000 this run (default 500), longest idle first
+  bd-park --days 30             idle days before a bead is parked (default 45)
+  bd-park --clock-days 21       idle days before a P0 or P1 is re-rated (default 14)
+  bd-park --quiet               print only when something moved or failed
+  bd-park --take <id>           put one parked bead back to open and claim it
+  bd-park --install-launchd | --uninstall-launchd       daily --apply, macOS
+
+Exit: 0 nothing to do, or everything was done
+      1 the tracker could not be read; nothing changed
+      2 usage
+      3 dry run, and something would move
+      4 a write failed (the others are done)
+      5 --apply refused: this machine's copy of the tracker is stale, the
+        tracker has no parked status yet, or a tracker sync held its lock
+        for longer than the wait
+
+Env: BD_BIN (default bd)
+     BD_PARK_DAYS          default 45
+     BD_PARK_GATE_DAYS     days after filing before an untaken bead is parked
+                           (default 7)
+     BD_PARK_GATE_FROM     the gate covers beads filed on or after this day
+                           (default 2026-12-01; "off" switches the gate off)
+     BD_PARK_CLOCK_DAYS    idle days before a P0 or P1 is re-rated (default 14;
+                           "off" switches the clock off)
+     BD_PARK_NOW           pins "now" (YYYY-MM-DDTHH:MM:SSZ) for the tests
+     BD_PARK_FRESH_DAYS    --apply refuses when no open bead changed for this
+                           many days (default 3): a copy that old has missed
+                           what other machines did, and parking from it
+                           undoes their work
+     BD_PARK_STALE_MARKER  the sync hook's "cannot sync" marker
+                           (default ~/.claude/logs/beads-tracker-stale-<workspace>)
+     BD_PARK_SYNC_LOCK     the sync hook's lock directory
+                           (default ~/.claude/locks/beads-sync-<workspace>.lock)
+     BD_PARK_LOCK_WAIT     seconds to wait for a sync that holds it before
+                           refusing (default 1800; a full sync takes about 20
+                           minutes)
+     BD_PARK_LOG           default ~/.claude/logs/beads-park.log
+"""
+
+import atexit
+import collections
+import datetime
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+BD = os.environ.get("BD_BIN", "bd")
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
+BEADS_REPO = SCRIPT_PATH.parent.parent
+
+STATUS = "parked"
+STATUS_ENTRY = "parked:frozen"
+PARK_PRIORITIES = (2, 3, 4)
+EXEMPT_TYPES = ("epic", "decision")
+DEFAULT_DAYS = 45
+DEFAULT_GATE_DAYS = 7
+GATE_FROM = "2026-12-01"
+WORKING = ("in_progress", "in_review")
+DEFAULT_LIMIT = 500      # a daily run parks about 90; more than this in one run is a first run or a wrong clock
+CLOCK_PRIORITIES = (0, 1)
+CLOCK_TO = 2
+DEFAULT_CLOCK_DAYS = 14
+# Labels whose beads the clock leaves at their priority, flagging them for a
+# person instead, and what it calls them. A title starting with HUMAN is a
+# human action too.
+KEEP_LABELS = {"incident": "an incident", "security": "a security finding",
+               "human": "a human action", "human-action": "a human action"}
+HUMAN_TITLE = re.compile(r"^\s*HUMAN\b")
+SHOWN = 25
+IDS_PER_LOG_LINE = 40
+
+# Comments the tracker's own machinery writes. They say a bead was looked at
+# or moved by a rule, not that someone took it.
+AUTOMATION = re.compile(
+    r"^(verify \d{4}-\d{2}-\d{2}\b|back from deferral\b"
+    r"|back from parked\b|parked \d{4}-\d{2}-\d{2}\b"
+    r"|re-rated \d{4}-\d{2}-\d{2}\b|priority clock \d{4}-\d{2}-\d{2}\b)", re.IGNORECASE)
+PARKED_COMMENT = re.compile(r"^parked \d{4}-\d{2}-\d{2}\b")
+FLAGGED_COMMENT = re.compile(r"^priority clock \d{4}-\d{2}-\d{2}\b")
+RERATED_COMMENT = re.compile(r"^re-rated \d{4}-\d{2}-\d{2}\b")
+BACK_COMMENT = re.compile(r"^back from parked\b", re.IGNORECASE)
+
+LIVE = "('open','parked')"
+PULL_REQUEST = "%github.com/%/pull/%"
+# One read each. The times differ by table: issues and comments are stored in
+# UTC, events in the server's local time. A rule measured in days does not
+# care, and the error is on the side of "more recent", which parks less.
+Q_ISSUES = (
+    "select i.id, i.status, i.priority, i.issue_type, coalesce(i.assignee,'') assignee, i.title, "
+    "i.created_at, i.updated_at, "
+    "coalesce(json_unquote(json_extract(i.metadata,'$.verified')),'') verified, "
+    f"(coalesce(i.description,'') like '{PULL_REQUEST}' or coalesce(i.notes,'') like '{PULL_REQUEST}') has_pr, "
+    "(select max(e.created_at) from events e where e.issue_id = i.id "
+    "and e.event_type not in ('label_added','label_removed') "
+    "and not coalesce(e.event_type = 'updated' and json_length(e.new_value) = 1 "
+    "and json_extract(e.new_value,'$.metadata') is not null, false)) last_event "
+    f"from issues i where i.status in {LIVE} "
+    "and coalesce(i.ephemeral,0) = 0 and coalesce(i.is_template,0) = 0")
+Q_COMMENTS = (
+    f"select c.issue_id, c.created_at, left(c.text, 60) head, (c.text like '{PULL_REQUEST}') has_pr "
+    f"from comments c join issues i on i.id = c.issue_id where i.status in {LIVE}")
+Q_LABELS = (
+    "select l.issue_id, l.label from labels l join issues i on i.id = l.issue_id "
+    "where l.label in ('needs-human'," + ",".join(f"'{label}'" for label in KEEP_LABELS) + ") "
+    f"and i.status in {LIVE}")
+Q_WAITING = (
+    "select distinct d.issue_id from dependencies d join issues b on b.id = d.depends_on_issue_id "
+    "where d.type = 'blocks' and b.status not in ('closed','parked')")
+# Every child of a parent that is not closed, with what says the parent is
+# being worked: its own status and owner, and each child's status.
+Q_FAMILY = (
+    "select k.issue_id child, k.depends_on_issue_id parent, p.status parent_status, "
+    "coalesce(p.assignee,'') parent_assignee, c.status child_status "
+    "from dependencies k join issues p on p.id = k.depends_on_issue_id join issues c on c.id = k.issue_id "
+    "where k.type = 'parent-child' and p.status <> 'closed'")
+
+
+def workspace():
+    """The directory the tracker repo is checked out in (BEADS_DIR wins: see bd-undefer-due)."""
+    beads_dir = os.environ.get("BEADS_DIR")
+    if beads_dir and os.path.isdir(beads_dir):
+        return pathlib.Path(beads_dir).resolve().parent.parent
+    return BEADS_REPO.parent
+
+
+WORKSPACE = workspace()
+LAUNCHD_LABEL = f"io.beads.park.{WORKSPACE.name}"
+PLIST_PATH = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+LOG_PATH = pathlib.Path(os.environ.get("BD_PARK_LOG")
+                        or pathlib.Path.home() / ".claude" / "logs" / "beads-park.log")
+STALE_MARKER = pathlib.Path(os.environ.get("BD_PARK_STALE_MARKER")
+                            or pathlib.Path.home() / ".claude" / "logs" / f"beads-tracker-stale-{WORKSPACE.name}")
+# templates/beads-sync.sh: LOCK="$HOME/.claude/locks/beads-sync-$WS_NAME.lock"
+SYNC_LOCK = pathlib.Path(os.environ.get("BD_PARK_SYNC_LOCK")
+                         or pathlib.Path.home() / ".claude" / "locks" / f"beads-sync-{WORKSPACE.name}.lock")
+DEFAULT_LOCK_WAIT = 1800
+DEFAULT_LOCK_POLL = 5
+
+
+class BdError(Exception):
+    pass
+
+
+def instant(value):
+    """A tracker time as a naive datetime, or None when it cannot be read."""
+    text = str(value or "").strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1]
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=None)
+
+
+def bd(arguments, stdin=None, timeout=180):
+    try:
+        done = subprocess.run([BD] + list(arguments), input=stdin, text=True,
+                              capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        raise BdError(f"{BD} is not on PATH")
+    except subprocess.TimeoutExpired:
+        raise BdError(f"bd {arguments[0]} did not answer in {timeout}s")
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip().splitlines()
+        raise BdError(detail[0] if detail else f"bd {arguments[0]} exited {done.returncode}")
+    return done.stdout
+
+
+def bd_json(arguments):
+    out = bd(list(arguments) + ["--json"])
+    try:
+        return json.loads(out or "null")
+    except ValueError:
+        raise BdError(f"bd {arguments[0]} did not print JSON")
+
+
+def rows(query):
+    data = bd_json(["sql", query])
+    if data is None:
+        return []
+    if not isinstance(data, list):
+        raise BdError("bd sql did not print a list")
+    return [row for row in data if isinstance(row, dict)]
+
+
+def truthy(value):
+    return value in (1, True, "1", "true")
+
+
+def read_tracker():
+    """Every open and parked bead, with what the rule needs to know about it."""
+    beads = {}
+    for row in rows(Q_ISSUES):
+        if not row.get("id"):
+            continue
+        beads[row["id"]] = {
+            "id": row["id"], "status": row.get("status"), "priority": row.get("priority"),
+            "issue_type": row.get("issue_type") or "", "assignee": row.get("assignee") or "",
+            "title": row.get("title") or "", "created": instant(row.get("created_at")),
+            "updated": instant(row.get("updated_at")), "verified": row.get("verified") or "",
+            "has_pr": truthy(row.get("has_pr")), "last_event": instant(row.get("last_event")),
+            "real_comment": None, "parked_at": None, "flagged_at": None, "comments": 0,
+            "needs_human": False, "keep_as": "", "waiting": False, "came_back": False, "rerated": False,
+            "parent_worked": False,
+        }
+    for row in rows(Q_COMMENTS):
+        bead = beads.get(row.get("issue_id"))
+        if bead is None:
+            continue
+        bead["comments"] += 1
+        when = instant(row.get("created_at"))
+        head = (row.get("head") or "").strip()
+        if truthy(row.get("has_pr")):
+            bead["has_pr"] = True
+        if when is None:
+            continue
+        if PARKED_COMMENT.match(head):
+            if bead["parked_at"] is None or when > bead["parked_at"]:
+                bead["parked_at"] = when
+        if BACK_COMMENT.match(head):
+            bead["came_back"] = True
+        if RERATED_COMMENT.match(head):
+            bead["rerated"] = True
+        if FLAGGED_COMMENT.match(head):
+            if bead["flagged_at"] is None or when > bead["flagged_at"]:
+                bead["flagged_at"] = when
+        if not AUTOMATION.match(head):
+            if bead["real_comment"] is None or when > bead["real_comment"]:
+                bead["real_comment"] = when
+    for row in rows(Q_LABELS):
+        bead = beads.get(row.get("issue_id"))
+        if bead is None:
+            continue
+        if row.get("label") == "needs-human":
+            bead["needs_human"] = True
+        elif row.get("label") in KEEP_LABELS and not bead["keep_as"]:
+            bead["keep_as"] = KEEP_LABELS[row["label"]]
+    for row in rows(Q_WAITING):
+        if row.get("issue_id") in beads:
+            beads[row["issue_id"]]["waiting"] = True
+    for bead in beads.values():
+        if not bead["keep_as"] and HUMAN_TITLE.match(bead["title"]):
+            bead["keep_as"] = "a human action"
+    family = rows(Q_FAMILY)
+    worked = {row.get("parent") for row in family
+              if row.get("parent_status") in WORKING or row.get("parent_assignee")
+              or row.get("child_status") in WORKING}
+    for row in family:
+        if row.get("parent") in worked and row.get("child") in beads:
+            beads[row["child"]]["parent_worked"] = True
+    return beads
+
+
+def stamp_moved(bead):
+    """True when the last write to the bead was the verify stamp.
+
+    The stamp exists to move updated_at (a check that re-reads the oldest beads
+    first sorts by it), so it is the one field change that says nothing about
+    anyone taking the bead.
+    """
+    if not bead["verified"] or bead["updated"] is None:
+        return False
+    try:
+        stamp = datetime.date.fromisoformat(bead["verified"][:10])
+    except ValueError:
+        return False
+    return 0 <= (bead["updated"].date() - stamp).days <= 1
+
+
+def last_activity(bead):
+    """When someone last worked on the bead: filed it, changed a field, or commented."""
+    moments = [bead["created"], bead["real_comment"]]
+    moments.append(bead["last_event"] if stamp_moved(bead) else bead["updated"])
+    moments = [moment for moment in moments if moment is not None]
+    return max(moments) if moments else None
+
+
+def gated(bead, gate):
+    """True when the gate at filing, not only the idle window, judges this bead."""
+    if gate is None or bead["created"] is None or bead["came_back"] or bead["rerated"]:
+        return False
+    return bead["created"] >= gate["from"]
+
+
+def why_open(bead, cutoff, gate=None):
+    """Why an open bead stays open, or "" when it is to be parked."""
+    if bead["priority"] not in PARK_PRIORITIES:
+        return "P0 or P1"
+    if bead["issue_type"] in EXEMPT_TYPES:
+        return "an epic or a decision"
+    if bead["assignee"]:
+        return "has an owner"
+    if bead["needs_human"]:
+        return "waits on a person (needs-human)"
+    if bead["has_pr"]:
+        return "names a pull request"
+    if bead["waiting"]:
+        return "waits on a bead that is still live"
+    last = last_activity(bead)
+    if last is None:
+        return "its dates cannot be read"
+    if gated(bead, gate):
+        if not bead["parent_worked"]:
+            return "" if bead["created"] <= gate["line"] else gate["young"]
+        return "a child of something being worked" if last > cutoff else ""
+    if last > cutoff:
+        return "worked on inside the window"
+    return ""
+
+
+def why_urgent(bead, clock_cutoff):
+    """Why an open P0 or P1 keeps its rating, or "" when the clock takes it to P2.
+
+    The same bead the park rule would leave open for being taken, waited on or
+    an epic, so that the two rules never disagree about who took a bead.
+    """
+    if bead["issue_type"] in EXEMPT_TYPES:
+        return "an epic or a decision"
+    if bead["assignee"]:
+        return "has an owner"
+    if bead["needs_human"]:
+        return "waits on a person (needs-human)"
+    if bead["has_pr"]:
+        return "names a pull request"
+    if bead["waiting"]:
+        return "waits on a bead that is still live"
+    if bead["parent_worked"]:
+        return "a child of something being worked"
+    last = last_activity(bead)
+    if last is None:
+        return "its dates cannot be read"
+    if last > clock_cutoff:
+        return "worked on inside the clock"
+    return ""
+
+
+def untaken(bead, cutoff):
+    """True when a bead to be parked is parked by the gate, not for being idle."""
+    last = last_activity(bead)
+    return last is not None and last > cutoff
+
+
+def park_note(bead, cutoff):
+    if untaken(bead, cutoff):
+        return f"filed {bead['created'].date()}, not taken"
+    return f"idle since {last_activity(bead).date()}"
+
+
+def why_back(bead):
+    """Why a parked bead comes back to open, or "" when it stays parked."""
+    if bead["priority"] in (0, 1):
+        return f"it is rated P{bead['priority']} now"
+    if bead["assignee"]:
+        return f"it has an owner now ({bead['assignee']})"
+    if bead["needs_human"]:
+        return "it carries needs-human now"
+    if bead["parked_at"] and bead["real_comment"] and bead["real_comment"] > bead["parked_at"]:
+        return f"someone commented on it on {bead['real_comment'].date()}"
+    return ""
+
+
+def describe(bead, note):
+    title = " ".join(bead["title"].split())
+    if len(title) > 90:
+        title = title[:89].rstrip() + "…"
+    return f"{bead['id']}  P{bead['priority']}  {note}  {title}"
+
+
+def show(bead_id):
+    data = bd_json(["show", bead_id])
+    if isinstance(data, list):
+        data = data[0] if data else None
+    return data if isinstance(data, dict) else None
+
+
+def comment_count(data):
+    if isinstance(data.get("comments"), list):
+        return len(data["comments"])
+    count = data.get("comment_count")
+    return count if isinstance(count, int) else None
+
+
+def still_parkable(bead):
+    """Read the bead again, just before writing to it.
+
+    The first run moves well over a thousand beads and takes many minutes.
+    Someone may have claimed, re-rated or commented on this one since the
+    list was read, and parking it then hides a bead that was just taken.
+    """
+    data = show(bead["id"])
+    if data is None:
+        return False, "it could not be read again"
+    if data.get("status") != "open":
+        return False, f"it is {data.get('status')} now"
+    if data.get("assignee"):
+        return False, "it has an owner now"
+    if data.get("priority") not in PARK_PRIORITIES:
+        return False, "it is P0 or P1 now"
+    if "needs-human" in (data.get("labels") or []):
+        return False, "it carries needs-human now"
+    if instant(data.get("updated_at")) != bead["updated"]:
+        return False, "it changed after the list was read"
+    count = comment_count(data)
+    if count is not None and count > bead["comments"]:
+        return False, "someone commented on it after the list was read"
+    return True, ""
+
+
+def park_comment(bead, today, days, gate_days=None):
+    last = last_activity(bead)
+    if gate_days is not None:
+        first = (f"parked {today}: filed on {bead['created'].date()} and not taken in {gate_days} days. "
+                 "A new bead stays open only when it has an owner, is P0 or P1, or is a child of "
+                 "something being worked.")
+    else:
+        first = (f"parked {today}: nobody took this bead in {days} days. It was last worked on "
+                 f"{last.date() if last else 'an unknown date'}, and it has no owner and no pull request.")
+    return "\n".join([
+        first,
+        "Parked means not taken. It does not mean wrong: nobody checked it before parking it.",
+        "It is out of bd ready and the open counts. bd search and bd show still find it.",
+        f"Take it: bd-park --take {bead['id']}",
+        "It also comes back by itself when someone comments on it, gives it an owner or rates it P0 or P1.",
+    ])
+
+
+def rerate_comment(bead, today, clock_days):
+    last = last_activity(bead)
+    return "\n".join([
+        f"re-rated {today}: P{bead['priority']} to P{CLOCK_TO}. Nobody took this bead in {clock_days} days: "
+        f"it was last worked on {last.date() if last else 'an unknown date'}, and it has no owner and no "
+        "pull request.",
+        "P0 and P1 say the work is urgent. An urgent bead nobody takes hides the ones somebody should.",
+        f"Still urgent? Put it back and take it: bd update {bead['id']} --priority {bead['priority']} --claim",
+    ])
+
+
+def flag_comment(bead, today, clock_days):
+    return "\n".join([
+        f"priority clock {today}: nobody took this bead in {clock_days} days. It is {bead['keep_as']}, so "
+        "the clock does not lower its priority: a person decides. Take it, lower it, or close it.",
+        f"It is not flagged again for {clock_days} days.",
+    ])
+
+
+def still_urgent_untaken(bead):
+    """Read the bead again just before re-rating it, as still_parkable does before parking."""
+    data = show(bead["id"])
+    if data is None:
+        return False, "it could not be read again"
+    if data.get("status") != "open":
+        return False, f"it is {data.get('status')} now"
+    if data.get("assignee"):
+        return False, "it has an owner now"
+    if data.get("priority") != bead["priority"]:
+        return False, f"it is P{data.get('priority')} now"
+    labels = data.get("labels") or []
+    for label in ["needs-human", *KEEP_LABELS]:
+        if label in labels:
+            return False, f"it carries {label} now"
+    if instant(data.get("updated_at")) != bead["updated"]:
+        return False, "it changed after the list was read"
+    count = comment_count(data)
+    if count is not None and count > bead["comments"]:
+        return False, "someone commented on it after the list was read"
+    return True, ""
+
+
+def back_comment(why, today, days):
+    return "\n".join([
+        f"back from parked {today}: {why}. It is open again.",
+        f"If nobody takes it, it is parked again after {days} days without activity.",
+    ])
+
+
+def status_names():
+    data = bd_json(["config", "get", "status.custom"])
+    value = (data or {}).get("value") if isinstance(data, dict) else ""
+    entries = [entry.strip() for entry in (value or "").split(",") if entry.strip()]
+    return entries
+
+
+def status_missing():
+    """Why the parked status cannot be used on this tracker, or "".
+
+    This script never adds the status itself. `bd config set status.custom`
+    leaves the config table uncommitted, bd then refuses every pull, and the
+    machine stops receiving other machines' work until someone commits that
+    row by hand (seen on one machine on 2026-11-30). A
+    status is added once, deliberately, by the steps in SETUP.md, and reaches
+    every other machine through the sync.
+    """
+    entries = status_names()
+    if any(entry.split(":")[0] == STATUS for entry in entries):
+        return ""
+    listed = ",".join(entries + [STATUS_ENTRY])
+    return (f"the {STATUS} status is not on this tracker (status.custom is {','.join(entries) or 'empty'}). "
+            f"On a machine that syncs it arrives with the next pull. To add it to a tracker that has never had it, "
+            f'follow SETUP.md "Adding a custom status" with the list {listed}')
+
+
+def stale_reason(beads, now, fresh_days):
+    """Why this machine's copy of the tracker must not be parked from, or ""."""
+    if STALE_MARKER.exists():
+        return f"the sync hook says this machine cannot sync ({STALE_MARKER})"
+    newest = max((bead["updated"] for bead in beads.values() if bead["updated"]), default=None)
+    if newest is None:
+        return "no open bead has a readable date"
+    if now - newest > datetime.timedelta(days=fresh_days):
+        return (f"no open bead changed since {newest.date()}, more than {fresh_days} days ago: "
+                "this copy has missed what other machines did")
+    return ""
+
+
+def lock_owner():
+    """The pid the sync lock records, or 0 when it records none."""
+    try:
+        text = (SYNC_LOCK / "pid").read_text().strip()
+    except OSError:
+        return 0
+    return int(text) if text.isdigit() else 0
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists and is someone else's
+    return True
+
+
+def release_sync_lock():
+    """Give the sync lock back, if this run holds it."""
+    if lock_owner() != os.getpid():
+        return
+    for step in ((SYNC_LOCK / "pid").unlink, SYNC_LOCK.rmdir):
+        try:
+            step()
+        except OSError:
+            pass
+
+
+def take_sync_lock(wait, poll):
+    """Hold the sync hook's lock for the writes. Returns "" or why it cannot."""
+    deadline = time.monotonic() + wait
+    told = False
+    while True:
+        owner = lock_owner()
+        if owner and not alive(owner) and lock_owner() == owner:
+            # The hook's lock_is_reclaimable: an owner that is recorded and gone.
+            for step in ((SYNC_LOCK / "pid").unlink, SYNC_LOCK.rmdir):
+                try:
+                    step()
+                except OSError:
+                    pass
+        try:
+            SYNC_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return f"the sync lock {SYNC_LOCK} cannot be taken ({error.strerror})"
+        try:
+            SYNC_LOCK.mkdir()
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                who = f"pid {owner}" if owner else "no owner recorded"
+                return (f"a tracker sync holds the lock ({SYNC_LOCK}, {who}) "
+                        f"and did not release it in {wait} seconds")
+            if not told:
+                print(f"bd-park: a tracker sync holds the lock, waiting up to {wait} seconds for it",
+                      file=sys.stderr)
+                told = True
+            time.sleep(poll)
+            continue
+        except OSError as error:
+            return f"the sync lock {SYNC_LOCK} cannot be taken ({error.strerror})"
+        try:
+            (SYNC_LOCK / "pid").write_text(f"{os.getpid()}\n")
+        except OSError as error:
+            try:
+                SYNC_LOCK.rmdir()
+            except OSError:
+                pass
+            return f"the sync lock {SYNC_LOCK} cannot be taken ({error.strerror})"
+        atexit.register(release_sync_lock)
+        # A stopped job still gives the lock back: without this, SIGTERM ends
+        # the run before atexit and the lock waits for the hook to reclaim it.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        return ""
+
+
+def log(line):
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with LOG_PATH.open("a") as handle:
+            handle.write(f"[{stamp}] {line}\n")
+    except OSError:
+        pass
+
+
+def log_ids(word, beads):
+    ids = [bead["id"] for bead in beads]
+    for start in range(0, len(ids), IDS_PER_LOG_LINE):
+        log(f"{word}: " + " ".join(ids[start:start + IDS_PER_LOG_LINE]))
+
+
+def take(bead_id):
+    try:
+        data = show(bead_id)
+    except BdError as error:
+        print(f"bd-park: could not read {bead_id}: {error}", file=sys.stderr)
+        return 1
+    if data is None:
+        print(f"bd-park: could not read {bead_id}", file=sys.stderr)
+        return 1
+    if data.get("status") != STATUS:
+        print(f"bd-park: {bead_id} is {data.get('status')}, not parked. Claim it with: bd update {bead_id} --claim",
+              file=sys.stderr)
+        return 2
+    try:
+        bd(["update", bead_id, "--status", "open", "--unset-metadata", "parked"])
+    except BdError as error:
+        print(f"bd-park: {bead_id} is still parked, the write failed: {error}", file=sys.stderr)
+        return 4
+    try:
+        bd(["update", bead_id, "--claim"])
+    except BdError as error:
+        print(f"bd-park: {bead_id} is open again, but the claim failed: {error}", file=sys.stderr)
+        return 4
+    log(f"taken: {bead_id}")
+    print(f"{bead_id} is open again and claimed. Read it first: bd-brief {bead_id}")
+    return 0
+
+
+def launchd_command(beads_dir, workspace, *arguments):
+    """The job's /bin/sh -c command, from scripts/bd_launchd.py like every launchd job that runs bd.
+
+    It exports the workspace's BEADS_DOLT_* settings before bd runs: without the
+    socket, a boot-time run starts bd's own dolt server and locks the
+    supervised one out.
+    """
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
+    import bd_launchd
+    return bd_launchd.job_command(beads_dir, workspace, SCRIPT_PATH, *arguments)
+
+
+def install_launchd():
+    beads_dir = os.environ.get("BEADS_DIR") or str(BEADS_REPO / ".beads")
+    launchd_log = f"{LOG_PATH}.launchd"
+    command = launchd_command(beads_dir, WORKSPACE, "--apply", "--quiet")
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>{command}</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>5</integer><key>Minute</key><integer>10</integer></dict>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>{launchd_log}</string>
+  <key>StandardErrorPath</key><string>{launchd_log}</string>
+</dict>
+</plist>
+"""
+    if ".worktrees" in SCRIPT_PATH.parts:
+        print(f"bd-park: refusing to install from a worktree ({SCRIPT_PATH}): the job would break when "
+              "the worktree is removed. Run this from the main checkout.", file=sys.stderr)
+        return 2
+    PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True)
+    PLIST_PATH.write_text(plist)
+    loaded = subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST_PATH)],
+                            capture_output=True, text=True)
+    if loaded.returncode != 0:
+        print(f"bd-park: launchctl bootstrap failed: {loaded.stderr.strip()}", file=sys.stderr)
+        return 1
+    print(f"installed {PLIST_PATH} (daily at 05:10, --apply), log: {launchd_log}")
+    return 0
+
+
+def uninstall_launchd():
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True)
+    if PLIST_PATH.exists():
+        PLIST_PATH.unlink()
+    print(f"removed {LAUNCHD_LABEL}")
+    return 0
+
+
+def number(arguments, name, lowest):
+    if not arguments or not arguments[0].isdigit() or int(arguments[0]) < lowest:
+        print(f"bd-park: {name} needs a number of {lowest} or more", file=sys.stderr)
+        return None
+    return int(arguments.pop(0))
+
+
+def main(argv):
+    apply, quiet, everything, limit = False, False, False, DEFAULT_LIMIT
+    days_text = os.environ.get("BD_PARK_DAYS", str(DEFAULT_DAYS))
+    fresh_text = os.environ.get("BD_PARK_FRESH_DAYS", "3")
+    if not days_text.isdigit() or int(days_text) < 1 or not fresh_text.isdigit() or int(fresh_text) < 1:
+        print("bd-park: BD_PARK_DAYS and BD_PARK_FRESH_DAYS must be numbers of 1 or more", file=sys.stderr)
+        return 2
+    days, fresh_days = int(days_text), int(fresh_text)
+    gate_text = os.environ.get("BD_PARK_GATE_DAYS", str(DEFAULT_GATE_DAYS))
+    gate_from_text = os.environ.get("BD_PARK_GATE_FROM", GATE_FROM).strip()
+    gate_from = None if gate_from_text == "off" else instant(gate_from_text + "T00:00:00")
+    if not gate_text.isdigit() or int(gate_text) < 1 or (gate_from_text != "off" and (
+            gate_from is None or len(gate_from_text) != 10)):
+        print('bd-park: BD_PARK_GATE_DAYS must be a number of 1 or more, and BD_PARK_GATE_FROM '
+              'a day (YYYY-MM-DD) or "off"', file=sys.stderr)
+        return 2
+    gate_days = int(gate_text)
+    clock_text = os.environ.get("BD_PARK_CLOCK_DAYS", str(DEFAULT_CLOCK_DAYS)).strip()
+    if clock_text != "off" and (not clock_text.isdigit() or int(clock_text) < 1):
+        print('bd-park: BD_PARK_CLOCK_DAYS must be a number of 1 or more, or "off"', file=sys.stderr)
+        return 2
+    clock_days = None if clock_text == "off" else int(clock_text)
+    arguments = list(argv)
+    while arguments:
+        argument = arguments.pop(0)
+        if argument in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if argument == "--apply":
+            apply = True
+        elif argument == "--quiet":
+            quiet = True
+        elif argument == "--all":
+            everything = True
+        elif argument == "--limit":
+            limit = number(arguments, "--limit", 1)
+            if limit is None:
+                return 2
+        elif argument == "--days":
+            days = number(arguments, "--days", 1)
+            if days is None:
+                return 2
+        elif argument == "--clock-days":
+            clock_days = number(arguments, "--clock-days", 1)
+            if clock_days is None:
+                return 2
+        elif argument == "--take":
+            if not arguments:
+                print("bd-park: --take needs a bead id", file=sys.stderr)
+                return 2
+            return take(arguments.pop(0))
+        elif argument == "--install-launchd":
+            return install_launchd()
+        elif argument == "--uninstall-launchd":
+            return uninstall_launchd()
+        else:
+            print(f"bd-park: unknown argument {argument}", file=sys.stderr)
+            return 2
+
+    now_text = os.environ.get("BD_PARK_NOW") or datetime.datetime.now(
+        datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = instant(now_text)
+    if now is None:
+        print(f"bd-park: cannot read the time {now_text!r}", file=sys.stderr)
+        return 2
+    today = now_text[:10]
+    cutoff = now - datetime.timedelta(days=days)
+    clock_cutoff = None if clock_days is None else now - datetime.timedelta(days=clock_days)
+    gate = None if gate_from is None else {
+        "from": gate_from, "line": now - datetime.timedelta(days=gate_days),
+        "young": f"filed less than {gate_days} days ago"}
+
+    try:
+        status_note = status_missing()
+        beads = read_tracker()
+    except BdError as error:
+        print(f"bd-park: could not read the tracker, nothing changed: {error}", file=sys.stderr)
+        log(f"FAILED to read the tracker: {error}")
+        return 1
+
+    to_park, staying, to_wake = [], collections.Counter(), []
+    to_rerate, to_flag = [], []
+    for bead in beads.values():
+        if (clock_cutoff is not None and bead["status"] == "open"
+                and bead["priority"] in CLOCK_PRIORITIES and not why_urgent(bead, clock_cutoff)):
+            if not bead["keep_as"]:
+                to_rerate.append(bead)
+            elif bead["flagged_at"] is None or bead["flagged_at"] <= clock_cutoff:
+                to_flag.append(bead)
+        if bead["status"] == "open":
+            reason = why_open(bead, cutoff, gate)
+            if reason:
+                staying[reason] += 1
+            else:
+                to_park.append(bead)
+        elif bead["status"] == STATUS:
+            reason = why_back(bead)
+            if reason:
+                to_wake.append((bead, reason))
+    # Longest idle first, so a --limit run takes the ones nobody touched for longest.
+    to_park.sort(key=lambda bead: (last_activity(bead), bead["id"]))
+    to_wake.sort(key=lambda pair: pair[0]["id"])
+    to_rerate.sort(key=lambda bead: (last_activity(bead), bead["id"]))
+    to_flag.sort(key=lambda bead: (last_activity(bead), bead["id"]))
+    left = len(to_park) - limit if len(to_park) > limit else 0
+    batch = to_park[:limit]
+    rerate_left = len(to_rerate) - limit if len(to_rerate) > limit else 0
+    rerate_batch = to_rerate[:limit]
+    parked_now = sum(1 for bead in beads.values() if bead["status"] == STATUS)
+
+    def say(text=""):
+        print(text)
+
+    def by_priority(group):
+        counts = collections.Counter(bead["priority"] for bead in group)
+        return ", ".join(f"P{priority} {counts[priority]}" for priority in sorted(counts))
+
+    def by_rule(group):
+        """How many of a group each rule moved: empty when the idle window moved them all."""
+        gate_count = sum(1 for bead in group if untaken(bead, cutoff))
+        if not gate_count:
+            return ""
+        return (f"{len(group) - gate_count} idle for {days} days, "
+                f"{gate_count} not taken {gate_days} days after filing")
+
+    def clock_lines(prefix):
+        lines = []
+        if rerate_batch:
+            shown_rerate = rerate_batch if everything else rerate_batch[:SHOWN]
+            lines += [f"  {prefix}: " + describe(bead, f"idle since {last_activity(bead).date()}")
+                      for bead in shown_rerate]
+            if len(rerate_batch) > len(shown_rerate):
+                lines.append(f"  and {len(rerate_batch) - len(shown_rerate)} more (bd-park --all lists them)")
+        if rerate_left:
+            lines.append(f"  and {rerate_left} beyond --limit {limit}, left for a later run")
+        lines += ["  person decides: " + describe(bead, f"{bead['keep_as']}, idle since {last_activity(bead).date()}")
+                  for bead in to_flag]
+        return lines
+
+    if not to_park and not to_wake and not to_rerate and not to_flag:
+        if not quiet:
+            say(f"bd-park: nothing to do ({sum(staying.values())} open, {parked_now} parked, "
+                f"none idle for {days} days without an owner).")
+        return 0
+
+    if not apply:
+        say(f"bd-park: {len(to_park)} open beads would be parked"
+            f"{'' if not to_park else f' ({by_priority(to_park)})'} and {len(to_wake)} parked "
+            f"beads would come back. Dry run, nothing written. Do it: bd-park --apply"
+            f"{'' if not left else f' --limit {len(to_park)}'}")
+        if status_note:
+            say(f"  {status_note}")
+        if by_rule(to_park):
+            say(f"  of those: {by_rule(to_park)}")
+        shown = batch if everything else batch[:SHOWN]
+        for bead in shown:
+            say("  park: " + describe(bead, park_note(bead, cutoff)))
+        if len(batch) > len(shown):
+            say(f"  and {len(batch) - len(shown)} more (bd-park --all lists them)")
+        if left:
+            say(f"  and {left} beyond --limit {limit}, left for a later run")
+        for bead, reason in to_wake:
+            say("  back: " + describe(bead, reason))
+        if not quiet:
+            say(f"  staying open: " + ", ".join(f"{count} {reason}" for reason, count in staying.most_common()))
+        if to_rerate or to_flag:
+            say(f"bd-park: the priority clock would re-rate {len(to_rerate)} P0/P1 beads to P{CLOCK_TO}"
+                f"{'' if not to_rerate else f' ({by_priority(to_rerate)})'} and flag {len(to_flag)} "
+                f"incident, security or human-action beads for a person: no owner, no pull "
+                f"request, idle for {clock_days} days.")
+            for line in clock_lines("re-rate"):
+                say(line)
+        return 3
+
+    refusal = stale_reason(beads, now, fresh_days)
+    if refusal:
+        print(f"bd-park: refusing to write, {refusal}. Nothing changed.", file=sys.stderr)
+        log(f"REFUSED: {refusal}")
+        return 5
+    if status_note:
+        print(f"bd-park: refusing to write, {status_note}. Nothing changed.", file=sys.stderr)
+        log(f"REFUSED: {status_note}")
+        return 5
+
+    if to_wake or batch or rerate_batch or to_flag:
+        wait_text = os.environ.get("BD_PARK_LOCK_WAIT", "")
+        poll_text = os.environ.get("BD_PARK_LOCK_POLL", "")
+        held = take_sync_lock(int(wait_text) if wait_text.isdigit() else DEFAULT_LOCK_WAIT,
+                              max(1, int(poll_text)) if poll_text.isdigit() else DEFAULT_LOCK_POLL)
+        if held:
+            print(f"bd-park: refusing to write, {held}. Nothing changed.", file=sys.stderr)
+            log(f"REFUSED: {held}")
+            return 5
+
+    parked, woken, skipped, failed = [], [], [], []
+    for bead, reason in to_wake:
+        bead_id = bead["id"]
+        try:
+            data = show(bead_id)
+        except BdError as error:
+            failed.append((bead_id, f"could not be read again: {error}"))
+            continue
+        if data is None or data.get("status") != STATUS:
+            skipped.append((bead_id, f"it is {(data or {}).get('status', 'unreadable')} now"))
+            continue
+        try:
+            bd(["update", bead_id, "--status", "open", "--unset-metadata", "parked"])
+        except BdError as error:
+            failed.append((bead_id, f"it is still parked: {error}"))
+            continue
+        woken.append((bead, reason))
+        try:
+            bd(["comment", bead_id, "--stdin"], stdin=back_comment(reason, today, days))
+        except BdError as error:
+            failed.append((bead_id, f"it is open again, but the comment was not written: {error}"))
+
+    for bead in batch:
+        bead_id = bead["id"]
+        try:
+            parkable, why_not = still_parkable(bead)
+        except BdError as error:
+            failed.append((bead_id, f"could not be read again: {error}"))
+            continue
+        if not parkable:
+            skipped.append((bead_id, why_not))
+            continue
+        try:
+            bd(["update", bead_id, "--status", STATUS, "--set-metadata", f"parked={today}"])
+        except BdError as error:
+            failed.append((bead_id, f"it is still open: {error}"))
+            continue
+        parked.append(bead)
+        try:
+            bd(["comment", bead_id, "--stdin"], stdin=park_comment(
+                bead, today, days, gate_days if untaken(bead, cutoff) else None))
+        except BdError as error:
+            failed.append((bead_id, f"it is parked, but the comment was not written: {error}"))
+
+    rerated, flagged = [], []
+    for bead in rerate_batch:
+        bead_id = bead["id"]
+        try:
+            urgent_untaken, why_not = still_urgent_untaken(bead)
+        except BdError as error:
+            failed.append((bead_id, f"could not be read again: {error}"))
+            continue
+        if not urgent_untaken:
+            skipped.append((bead_id, why_not))
+            continue
+        try:
+            bd(["update", bead_id, "--priority", str(CLOCK_TO)])
+        except BdError as error:
+            failed.append((bead_id, f"it is still P{bead['priority']}: {error}"))
+            continue
+        rerated.append(bead)
+        try:
+            bd(["comment", bead_id, "--stdin"], stdin=rerate_comment(bead, today, clock_days))
+        except BdError as error:
+            failed.append((bead_id, f"it is P{CLOCK_TO} now, but the comment was not written: {error}"))
+
+    for bead in to_flag:
+        try:
+            bd(["comment", bead["id"], "--stdin"], stdin=flag_comment(bead, today, clock_days))
+        except BdError as error:
+            failed.append((bead["id"], f"it keeps its priority, but the comment flagging it was not written: {error}"))
+            continue
+        flagged.append(bead)
+
+    release_sync_lock()
+    clock_note = ""
+    if to_rerate:
+        clock_note += f", re-rated {len(rerated)} of {len(to_rerate)} to P{CLOCK_TO}"
+        if rerated:
+            clock_note += f" ({by_priority(rerated)})"
+    if to_flag:
+        clock_note += f", flagged {len(flagged)} of {len(to_flag)} beads the clock does not lower for a person"
+    summary = (f"parked {len(parked)} of {len(to_park)}"
+               f"{f': {by_rule(parked)}' if by_rule(parked) else f' idle for {days} days'}"
+               f"{'' if not parked else f' ({by_priority(parked)})'}"
+               f", brought back {len(woken)} of {len(to_wake)}"
+               f"{clock_note}"
+               f"{'' if not skipped else f', {len(skipped)} skipped'}"
+               f"{'' if not failed else f', {len(failed)} failed'}"
+               f"{'' if not left else f', {left} left for a later run'}"
+               f"{'' if not rerate_left else f', {rerate_left} re-rates left for a later run'}")
+    log(summary)
+    log_ids("parked", parked)
+    log_ids("back", [bead for bead, _ in woken])
+    log_ids("re-rated", rerated)
+    log_ids("flagged", flagged)
+    for bead_id, why in failed:
+        log(f"FAILED {bead_id}: {why}")
+
+    if parked or woken or rerated or flagged or failed or not quiet:
+        say(f"bd-park: {summary}.")
+        shown = parked if everything else parked[:SHOWN]
+        for bead in shown:
+            say("  parked: " + describe(bead, park_note(bead, cutoff)))
+        if len(parked) > len(shown):
+            say(f"  and {len(parked) - len(shown)} more, all listed in {LOG_PATH}")
+        for bead, reason in woken:
+            say("  open again: " + describe(bead, reason))
+        shown_rerated = rerated if everything else rerated[:SHOWN]
+        for bead in shown_rerated:
+            say("  re-rated: " + describe(bead, f"idle since {last_activity(bead).date()}"))
+        if len(rerated) > len(shown_rerated):
+            say(f"  and {len(rerated) - len(shown_rerated)} more, all listed in {LOG_PATH}")
+        for bead in flagged:
+            say("  person decides: " + describe(bead, f"{bead['keep_as']}, idle since {last_activity(bead).date()}"))
+        for bead_id, why in skipped[:SHOWN]:
+            say(f"  skipped {bead_id}: {why}")
+        if len(skipped) > SHOWN:
+            say(f"  and {len(skipped) - SHOWN} more skipped")
+        for bead_id, why in failed:
+            say(f"  FAILED {bead_id}: {why}")
+    return 4 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

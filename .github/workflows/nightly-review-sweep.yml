@@ -51,8 +51,9 @@ jobs:
     runs-on: ubuntu-latest
     # The sweep step bounds itself (SWEEP_BUDGET below) well inside this, so
     # the push-back always gets to run: a job cancelled by this limit skips
-    # it and discards every close the sweep made.
-    timeout-minutes: 150
+    # it and discards every close the sweep made. Bootstrap is bounded at 45
+    # minutes, the sweep at 111, and the longest push-back so far took 14.
+    timeout-minutes: 180
     env:
       BD_VERSION: "1.1.0"
       BD_NON_INTERACTIVE: "1"
@@ -106,12 +107,15 @@ jobs:
           dolt version
 
       - name: Bootstrap tracker from Dolt remote
+        # Bounded, so slow clones fail here, before anything is swept, and
+        # never use up the time the push-back needs at the end.
+        timeout-minutes: 45
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           # The committed sync.remote is SSH (for laptops); CI authenticates
-          # over https with the job token. Runner-local edit only — the jsonl
-          # commit below adds specific paths, so this never lands on main.
+          # over https with the job token. Runner-local edit only: this job
+          # commits nothing to the repository, so this never lands on main.
           #
           # This writes a credential into a file on the runner, which is
           # unavoidable: dolt reads its remote from config.yaml. Bound the
@@ -129,7 +133,49 @@ jobs:
           # above; the scrub step restores both files.
           jq '.dolt_mode = "embedded"' .beads/metadata.json > /tmp/metadata.json
           mv /tmp/metadata.json .beads/metadata.json
-          bd bootstrap --yes
+          # Clone from a fixed copy of the remote, never from the remote itself.
+          # The dolt inside bd 1.1.0 fetches the ref again whenever its last
+          # fetch is over a second old, so a push during the minutes a clone
+          # takes hands it a manifest that names a table file it never opened:
+          # "manifest referenced table file for which there is no chunkSource".
+          # Three clones in a row died of that on 2026-12-27. One `git fetch`
+          # is one version of the remote, and
+          # `insteadOf`, set for the bootstrap alone, sends every fetch dolt
+          # makes to that copy. dolt still records the GitHub address, so the
+          # pull and the push at the end of this job go to GitHub.
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          copy="$RUNNER_TEMP/tracker-copy.git"
+          clone_tracker() {
+            git init -q --bare "$copy" || return 1
+            timeout -k 20 15m git -C "$copy" fetch -q --no-tags "$remote" \
+              +refs/dolt/data:refs/dolt/data || return 1
+            # dolt refuses a remote without a branch; any commit will do.
+            git -C "$copy" update-ref refs/heads/main refs/dolt/data || return 1
+            echo "fixed copy: $(git -C "$copy" rev-parse refs/dolt/data), $(du -sh "$copy" | cut -f1)"
+            # With https off, a fetch that misses the copy fails instead of
+            # quietly going to GitHub.
+            GIT_CONFIG_COUNT=2 \
+              GIT_CONFIG_KEY_0="url.file://$copy.insteadOf" \
+              GIT_CONFIG_VALUE_0="$remote" \
+              GIT_CONFIG_KEY_1="protocol.https.allow" \
+              GIT_CONFIG_VALUE_1="never" \
+              timeout -k 20 15m bd bootstrap --yes || return 1
+          }
+          # The retry is for GitHub or the network failing. Both downloads grow
+          # with the tracker's history; raise the 15 minutes before they get
+          # close.
+          for attempt in 1 2 3 4; do
+            rm -rf "$copy" .beads/embeddeddolt
+            if clone_tracker; then
+              df -h .beads | tail -1
+              rm -rf "$copy"
+              exit 0
+            fi
+            echo "::warning::tracker bootstrap attempt $attempt of 4 failed"
+            sleep 10
+          done
+          echo "::error::the tracker bootstrap failed 4 times; nothing was swept"
+          exit 1
 
       - name: Sweep beads whose citing PRs merged
         env:
@@ -281,15 +327,13 @@ jobs:
           # dolt above, with the history settings.
           publish() { (cd "$db_dir" && dolt push origin main); }
           publish || { bd dolt pull || true; publish; }
-          bd export -o .beads/issues.jsonl
-          if ! git diff --quiet -- .beads/issues.jsonl; then
-            git config user.name "beads-nightly-sweep"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add .beads/issues.jsonl
-            git commit -m "chore: sync issue export (nightly sweep)"
-            git pull --rebase origin main && git push origin main ||
-              echo "::warning::jsonl export commit not pushed (concurrent update); the Dolt push above already carried the real data"
-          fi
+          # No jsonl export is committed here. It is a full export of the
+          # database, which outgrows GitHub's 100 MB file limit, and the commit
+          # step that used to be here also failed every night for a reason of
+          # its own: its `git pull --rebase` refused over the job's own
+          # unstaged edits to .beads/config.yaml (the credential) and
+          # .beads/metadata.json (embedded mode), behind a warning that blamed
+          # a concurrent update. The Dolt push above is the data.
 
       # Runs even when an earlier step fails, so a crashed job never leaves
       # the token sitting in the workspace.

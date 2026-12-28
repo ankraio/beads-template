@@ -1,0 +1,175 @@
+#!/usr/bin/env -S python3 -I
+"""bd-ready: what `bd ready` lists, without loading the whole backlog.
+
+    bd-ready [-n N] [-p PRIORITY] [-t TYPE] [-u | -a NAME] [-l LABEL] [--exclude-label LABEL]
+    bd-ready <anything else bd ready takes>      runs `bd ready` itself
+
+Why it exists. When its list is cut off, `bd ready` 1.1.0 reads every ready
+bead a second time, in full, only to print "Showing 100 of N". On
+2026-12-28, in the tracker this setup grew in, that took 0.7 to 1.3 s with the
+text in the server's memory and 9 to 18 s when macOS had swapped it out.
+bd-ready asks for the columns it shows and a count, in one query. bd 1.4.2 counts with a COUNT, so
+once the pin is past it this script is a convenience and can go.
+
+The rules are bd's own (internal/storage/sqlbuild/ready.go, v1.1.0): status
+open, not pinned, not blocked, not ephemeral, not one of bd's internal types,
+not deferred and not the child of a deferred parent; by priority, then newest
+first. scripts/test-bd-ready pins them on a scratch Dolt database.
+
+It runs `bd ready` with the same arguments, and so prints what bd prints, for
+every option it does not know (--json, --claim, --parent, --sort, ...), when
+nothing is ready, when the tracker holds wisps (bd's temporary issues, which
+this query does not read), and when its own query fails. It does not read bd's
+own settings: `json` and `directory.labels` change bd ready and not this, so a
+tracker that sets either should use `bd ready`.
+
+Exit: 0 listed, otherwise whatever `bd ready` exits with. Never writes.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import bd_head as head  # noqa: E402
+
+TYPES = ("bug", "task", "feature", "epic", "chore", "decision")
+HIDDEN_TYPES = ("merge-request", "gate", "molecule", "rig", "agent", "role", "message")
+SAFE_VALUE = re.compile(r"^[^'\"\\\x00-\x1f]{1,200}$")
+READY = (
+    "i.status = 'open' and (i.pinned = 0 or i.pinned is null) and i.is_blocked = 0 "
+    "and (i.ephemeral = 0 or i.ephemeral is null) "
+    "and (i.defer_until is null or i.defer_until <= utc_timestamp()) "
+    "and i.id not in (select d.issue_id from dependencies d "
+    "join issues p on p.id = d.depends_on_issue_id "
+    "where d.type = 'parent-child' and p.defer_until > utc_timestamp())"
+)
+
+
+def hand_over(argv, why=None):
+    """Become `bd ready` with the arguments as they were given."""
+    if why:
+        sys.stderr.write(f"bd-ready: {why}; running bd ready\n")
+    sys.stdout.flush()
+    try:
+        os.execvp(head.BD, [head.BD, "ready"] + argv)
+    except OSError as error:
+        sys.stderr.write(f"bd-ready: cannot run {head.BD}: {error}\n")
+        sys.exit(1)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def parse(argv):
+    """The options this script answers itself, or None when bd should."""
+    parser = Parser(add_help=False, allow_abbrev=False)
+    parser.add_argument("-n", "--limit", type=int, default=100)
+    parser.add_argument("-p", "--priority", type=int)
+    parser.add_argument("-t", "--type", choices=TYPES)
+    parser.add_argument("-u", "--unassigned", action="store_true")
+    parser.add_argument("-a", "--assignee")
+    parser.add_argument("-l", "--label", action="append", default=[])
+    parser.add_argument("--exclude-label", action="append", default=[])
+    try:
+        options = parser.parse_args(argv)
+    except ValueError:
+        return None
+    for name in ("label", "exclude_label"):
+        values = [part.strip() for item in getattr(options, name) for part in item.split(",")]
+        setattr(options, name, [value for value in values if value])
+    texts = options.label + options.exclude_label
+    if options.assignee is not None:
+        texts.append(options.assignee)
+    if options.limit < 0 or not all(SAFE_VALUE.match(text) for text in texts):
+        return None
+    return options
+
+
+def quoted(values):
+    return ", ".join(f"'{value}'" for value in values)
+
+
+def query(options):
+    where = [READY]
+    if options.priority is not None:
+        where.append(f"i.priority = {options.priority}")
+    if options.type:
+        where.append(f"i.issue_type = '{options.type}'")
+    else:
+        where.append(f"i.issue_type not in ({quoted(HIDDEN_TYPES)})")
+    if options.unassigned:
+        where.append("(i.assignee is null or i.assignee = '')")
+    elif options.assignee:
+        where.append(f"i.assignee = '{options.assignee}'")
+    for label in options.label:
+        where.append(f"i.id in (select issue_id from labels where label = '{label}')")
+    if options.exclude_label:
+        where.append("i.id not in (select issue_id from labels "
+                     f"where label in ({quoted(options.exclude_label)}))")
+    limit = f" limit {options.limit}" if options.limit else ""
+    # Joins, not subqueries in the select list: Dolt runs those once per row,
+    # and with --limit 0 that passed bd's 10 s read timeout.
+    return (
+        "select r.id, r.title, r.priority, r.issue_type, r.total, w.wisps, e.title epic "
+        "from (select i.id, i.title, i.priority, i.issue_type, i.created_at, count(*) over () total "
+        f"from issues i where {' and '.join(where)} "
+        f"order by i.priority, i.created_at desc, i.id{limit}) r "
+        "cross join (select count(*) wisps from wisps) w "
+        "left join dependencies d on d.issue_id = r.id and d.type = 'parent-child' "
+        "left join issues e on e.id = d.depends_on_issue_id and e.issue_type = 'epic' "
+        "order by r.priority, r.created_at desc, r.id"
+    )
+
+
+def one_per_bead(rows):
+    """A bead with several parents comes back once per parent: keep one row,
+    with an epic when any of them is one."""
+    beads = {}
+    for row in rows:
+        kept = beads.setdefault(row["id"], row)
+        kept["epic"] = kept.get("epic") or row.get("epic")
+    return list(beads.values())
+
+
+def line(row):
+    kind = f"[{row['issue_type']}] " if row["issue_type"] in ("bug", "epic") else ""
+    epic = f" ← {row['epic']}" if row.get("epic") else ""
+    return f"○ {row['id']} ● P{row['priority']} {kind}{row['title']}{epic}"
+
+
+def main(argv):
+    if argv in (["-h"], ["--help"]):
+        sys.stdout.write(__doc__)
+        return
+    options = parse(argv)
+    if options is None:
+        hand_over(argv)
+    try:
+        code, out, err = head.run_bd(["sql", query(options), "--json"], timeout=30)
+        if code != 0:
+            raise head.BdError(((err or out).strip().splitlines() or [f"exit {code}"])[0])
+        rows = head.json.loads(out)
+        if not rows or int(rows[0]["wisps"]):
+            hand_over(argv)
+        rows = one_per_bead(rows)
+        lines = [line(row) for row in rows]
+        total = int(rows[0]["total"])
+    except (head.BdError, ValueError, KeyError, TypeError) as error:
+        hand_over(argv, f"its own query failed ({error})")
+    print("\n".join(lines))
+    print("\n" + "-" * 80)
+    print(f"Ready: {len(rows)} issues with no active blockers")
+    if total > len(rows):
+        print(f"Showing {len(rows)} of {total} ready issues. Use -n to show more.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())

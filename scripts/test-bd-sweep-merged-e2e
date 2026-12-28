@@ -97,7 +97,27 @@ case "${1:-}" in
     # without the flag, not an error. A fake that ignored flags passed the
     # parked-parent tests while the live sweep still reported MISRECORDED.
     list)
-        if printf '%s\n' "$@" | grep -qx -- --all; then
+        # The parent-scoped listing children_still_open reads.
+        # Real bd selects on the parent-child EDGE and hides closed rows
+        # without --all. A bead can hold two such edges: it is then listed
+        # under both parents while its `parent` field names one,
+        # and `also_under` is the fixture's second edge.
+        # list-parent-seq scripts the next calls, one letter each: F fails,
+        # anything else (and an empty or missing file) answers.
+        parent="" prev=""
+        for a in "$@"; do [ "$prev" = --parent ] && parent=$a; prev=$a; done
+        if [ -n "$parent" ]; then
+            seq=$(cat "$E2E_DIR/list-parent-seq" 2>/dev/null || true)
+            printf '%s' "${seq#?}" > "$E2E_DIR/list-parent-seq"
+            if [ "${seq%"${seq#?}"}" = F ]; then
+                echo "Error: read tcp 127.0.0.1:51016->127.0.0.1:59609: i/o timeout" >&2
+                exit 1
+            fi
+            # E2E_EMPTY_PARENT_LISTING=1: bd exits 0 with an empty body.
+            [ "${E2E_EMPTY_PARENT_LISTING:-0}" = 1 ] && exit 0
+            jq -c --arg p "$parent" '[ .[] | select((.status // "") != "closed")
+                | select((.parent // "") == $p or (.also_under // "") == $p) ]' "$E2E_DIR/bd-list.json"
+        elif printf '%s\n' "$@" | grep -qx -- --all; then
             # One refused listing, for the scenario where a failure must not be
             # remembered as an answer.
             if [ -e "$E2E_DIR/fail-next-list-all" ]; then
@@ -126,8 +146,26 @@ case "${1:-}" in
             echo "cannot close $id: blocked by open issues [acme-zzz] (use --force to override)" >&2
             exit 1
         fi
+        # E2E_EPIC_CLOSE=1 models an epic bd will not close, in bd 1.1.0's words:
+        # an epic with an open child is refused without --force.
+        if [ "${E2E_EPIC_CLOSE:-0}" = 1 ]; then
+            echo "cannot close epic $id: 1 open child issue(s); close children first or use --force to override" >&2
+            exit 1
+        fi
         printf '%s %s\n' "$id" "$*" >> "$E2E_DIR/closed.log"
         echo "closed $id" ;;
+    # The record of what a delivering PR relied on: the one
+    # comment the sweep writes, always from stdin. Any other shape is
+    # unmodelled. E2E_FAIL_COMMENT=1 is a tracker that will not take it.
+    comment)
+        [ "$#" = 3 ] && [ "$3" = --stdin ] || { printf 'bd %s\n' "$*" >> "$E2E_DIR/unexpected.log"; exit 90; }
+        if [ "${E2E_FAIL_COMMENT:-0}" = 1 ]; then
+            echo "Error: database is locked by another dolt process" >&2
+            exit 1
+        fi
+        cat > "$E2E_DIR/comment-$2.txt"
+        printf '%s\n' "$2" >> "$E2E_DIR/comments.log"
+        echo "Comment added to $2" ;;
     *) printf 'bd %s\n' "$*" >> "$E2E_DIR/unexpected.log"; exit 90 ;;
 esac
 FAKE_BD
@@ -316,7 +354,9 @@ scenario() {
     # Never the real ~/.cache: the ETag cache is per scenario unless a
     # scenario deliberately shares it between two runs.
     export BD_SWEEP_CACHE_DIR="$E2E_DIR/cache"
-    export E2E_FAIL_SEARCH=0 E2E_FAIL_GRAPHQL=0 E2E_FAIL_REST=0 E2E_FAIL_OPENPRS=0 E2E_FAIL_CLOSE=0 E2E_BLOCKED_CLOSE=0
+    export E2E_FAIL_SEARCH=0 E2E_FAIL_GRAPHQL=0 E2E_FAIL_REST=0 E2E_FAIL_OPENPRS=0 E2E_FAIL_CLOSE=0 E2E_BLOCKED_CLOSE=0 E2E_EPIC_CLOSE=0
+    export E2E_FAIL_COMMENT=0 E2E_EMPTY_PARENT_LISTING=0
+    : > "$E2E_DIR/comments.log"
     unset E2E_RATE_CORE E2E_RATE_GRAPHQL E2E_RATE_SEARCH E2E_REFUSE_CORE E2E_REFUSE_GRAPHQL E2E_REFUSE_SEARCH
     unset BD_SWEEP_RATE_RESERVE_PCT BD_SWEEP_RATE_WAIT
     export E2E_RATE_RESET_AT=$(( $(date +%s) + 3600 ))
@@ -352,9 +392,13 @@ bead() {
 # sweeps itself (it is closed, or not in_review/in_progress) but whose
 # parentage the parked-parent check has to be able to see.
 child_row() {
-    # child_row <id> <parent> [status]
-    BEAD_ROWS+=("$(jq -nc --arg id "$1" --arg p "$2" --arg st "${3:-closed}" \
-        '{id: $id, status: $st, parent: $p}')")
+    # child_row <id> <parent> [status] [also_under] [created_at]
+    # also_under: a second parent-child edge, which `bd list --parent` follows
+    # and the row's `parent` field does not name. created_at as bd writes it
+    # (2026-08-06T10:00:00Z); left out, the row has none, which holds a parent.
+    BEAD_ROWS+=("$(jq -nc --arg id "$1" --arg p "$2" --arg st "${3:-closed}" --arg u "${4:-}" --arg c "${5:-}" \
+        '{id: $id, status: $st, parent: $p} + (if $u == "" then {} else {also_under: $u} end)
+         + (if $c == "" then {} else {created_at: $c} end)')")
     printf '%s\n' "${BEAD_ROWS[@]}" | jq -sc . > "$E2E_DIR/bd-list.json"
 }
 
@@ -446,6 +490,13 @@ finish() {
     if [ -s "$E2E_DIR/unexpected.log" ]; then
         fail "the fakes saw a call they do not model: $(tr '\n' ';' < "$E2E_DIR/unexpected.log")"
     fi
+    # The sweep comments on a bead only to record what its PR relied on. A
+    # scenario that expects that says so (EXPECT_COMMENTS);
+    # anywhere else a comment is the sweep writing where it never did.
+    if [ "$(tr '\n' ' ' < "$E2E_DIR/comments.log")" != "${EXPECT_COMMENTS:-}" ]; then
+        fail "the sweep commented on '$(tr '\n' ' ' < "$E2E_DIR/comments.log")', expected '${EXPECT_COMMENTS:-}'"
+    fi
+    EXPECT_COMMENTS=""
     if [ "$FAILED" = "$SC_FAILED_BEFORE" ]; then
         pass "$SC_NAME"
     else
@@ -1122,6 +1173,305 @@ expect_not_closed acme-aaa
 expect_calls 1 "searches: the refused one, not retried" search
 ! awk '$1 >= 20 { found = 1 } END { exit !found }' "$E2E_DIR/slept" 2>/dev/null ||
     fail "the sweep slept toward an hour-away reset (slept: $(tr '\n' ' ' < "$E2E_DIR/slept"))"
+finish
+
+# --- the child listing -----------------------------------
+# Before a close the sweep asks bd whether the bead has children still open.
+# It used to read the whole open tracker for that, once per closable bead, and
+# a failed read held the bead in review: 1,020 such lines in one machine's
+# sweep log, 146 beads still parked on them.
+parent_listings() { grep -c -e "^list --parent ${1:-}" "$E2E_DIR/bd-calls.log"; }
+waits() { awk -v w="${BD_SWEEP_BD_RETRY_WAIT:-2}" '$1 == w { n++ } END { print n + 0 }' "$E2E_DIR/slept" 2>/dev/null; }
+
+scenario "the child listing is scoped to the parent, never the whole tracker"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+bead acme-bbb 2026-08-01T00:00:00Z "delivered in api#101"
+pr $OWNER/api 100 MERGED "acme-aaa: one" acme-aaa-one "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 101 MERGED "acme-bbb: two" acme-bbb-two "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_closed acme-aaa
+expect_closed acme-bbb
+[ "$(grep -cx -e 'list --parent acme-aaa --limit 0 --json' "$E2E_DIR/bd-calls.log")" = 1 ] ||
+    fail "acme-aaa's children were not asked for with one parent-scoped listing: $(grep '^list' "$E2E_DIR/bd-calls.log" | tr '\n' ';')"
+[ "$(grep -cx -e 'list --parent acme-bbb --limit 0 --json' "$E2E_DIR/bd-calls.log")" = 1 ] ||
+    fail "acme-bbb's children were not asked for with one parent-scoped listing"
+! grep -qx -e 'list --limit 0 --json' "$E2E_DIR/bd-calls.log" ||
+    fail "the whole open tracker was listed for a bead's children"
+finish
+
+scenario "a child listing that fails once is asked again, and the bead closes"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+pr $OWNER/api 100 MERGED "acme-aaa: one" acme-aaa-one "why" 2026-08-05T09:00:00Z
+printf 'F' > "$E2E_DIR/list-parent-seq"
+run_sweep --apply
+expect_rc 0
+expect_closed acme-aaa
+expect_silent_about DEGRADED
+[ "$(parent_listings acme-aaa)" = 2 ] || fail "asked $(parent_listings acme-aaa) time(s), wanted 2: the failed one, then one that answers"
+[ "$(waits)" = 1 ] || fail "waited $(waits) time(s) before asking again, wanted 1"
+finish
+
+scenario "a child listing that fails twice leaves the bead open on an unknown answer"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+pr $OWNER/api 100 MERGED "acme-aaa: one" acme-aaa-one "why" 2026-08-05T09:00:00Z
+printf 'FF' > "$E2E_DIR/list-parent-seq"
+run_sweep --apply
+expect_rc 3
+expect_says "acme-aaa: DEGRADED — would close, but its children could not be listed — leaving open"
+expect_says "Sweep DEGRADED — some lookups did not resolve (GitHub, or bd for a bead's children)"
+expect_not_closed acme-aaa
+[ "$(parent_listings acme-aaa)" = 2 ] || fail "asked $(parent_listings acme-aaa) time(s), wanted 2"
+finish
+
+scenario "a listing that answers nothing at all is a failed read, not a bead without children"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+pr $OWNER/api 100 MERGED "acme-aaa: one" acme-aaa-one "why" 2026-08-05T09:00:00Z
+# bd exits 0 and prints nothing: `[]` is "no children", an empty body is not.
+export E2E_EMPTY_PARENT_LISTING=1
+run_sweep --apply
+expect_rc 3
+expect_says "acme-aaa: DEGRADED — would close, but its children could not be listed — leaving open"
+expect_not_closed acme-aaa
+finish
+
+scenario "once the tracker has failed twice, the next bead is asked once and without a wait"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+bead acme-bbb 2026-08-01T00:00:00Z "delivered in api#101"
+pr $OWNER/api 100 MERGED "acme-aaa: one" acme-aaa-one "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 101 MERGED "acme-bbb: two" acme-bbb-two "why" 2026-08-05T09:00:00Z
+printf 'FFFF' > "$E2E_DIR/list-parent-seq"
+run_sweep --apply
+expect_rc 3
+expect_not_closed acme-aaa
+expect_not_closed acme-bbb
+[ "$(parent_listings)" = 3 ] || fail "asked $(parent_listings) time(s) for two beads, wanted 3: two for the first, one for the second"
+[ "$(waits)" = 1 ] || fail "waited $(waits) time(s), wanted 1: a tracker that is not answering is not waited for again"
+finish
+
+scenario "a tracker that answers again is asked twice again"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+bead acme-bbb 2026-08-01T00:00:00Z "delivered in api#101"
+bead acme-ccc 2026-08-01T00:00:00Z "delivered in api#102"
+pr $OWNER/api 100 MERGED "acme-aaa: one" acme-aaa-one "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 101 MERGED "acme-bbb: two" acme-bbb-two "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 102 MERGED "acme-ccc: three" acme-ccc-three "why" 2026-08-05T09:00:00Z
+# first bead: fails twice. second: answers. third: fails, then answers.
+printf 'FFOFO' > "$E2E_DIR/list-parent-seq"
+run_sweep --apply
+expect_rc 3
+[ "$(grep -c . "$E2E_DIR/closed.log")" = 2 ] || fail "$(grep -c . "$E2E_DIR/closed.log") bead(s) closed, wanted 2 of 3"
+[ "$(printf '%s\n' "$OUT" | grep -c 'children could not be listed')" = 1 ] || fail "wanted one bead left on an unknown answer"
+[ "$(parent_listings)" = 5 ] || fail "asked $(parent_listings) time(s), wanted 5"
+[ "$(waits)" = 2 ] || fail "waited $(waits) time(s), wanted 2: once for the first bead, once for the third"
+finish
+
+scenario "an open child still holds its parent"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open
+child_row acme-par.2 acme-par closed
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "acme-par: PRs merged ( $OWNER/api#100) but children still open — acme-par.1(open)"
+expect_silent_about "acme-par.2"
+expect_not_closed acme-par
+finish
+
+scenario "a bead listed under a second parent holds only the parent its record names"
+# `bd list --parent` follows the edge, so acme-one.1 is returned for both
+# parents. The rule did not change with the narrower read: the row's own
+# `parent` field decides, as it did when the whole tracker was listed.
+bead acme-one 2026-08-01T00:00:00Z "delivered in api#100" in_review
+bead acme-two 2026-08-01T00:00:00Z "delivered in api#101"
+child_row acme-one.1 acme-one open acme-two
+pr $OWNER/api 100 MERGED "acme-one: its own part" acme-one-own-part "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 101 MERGED "acme-two: two" acme-two-two "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "acme-one: PRs merged ( $OWNER/api#100) but children still open — acme-one.1(open)"
+expect_not_closed acme-one
+expect_closed acme-two
+finish
+
+# --- a follow-up does not hold its parent ---------------------
+# A child filed before the parent's last delivering PR merged is part of what
+# the parent set out to do; one filed after it is work found later. Only the
+# first kind holds the parent in review.
+scenario "a follow-up filed after the parent's PR merged does not hold it"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open "" 2026-08-06T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "acme-par: CLOSED — $OWNER/api#100 (follow-ups filed after it merged stay open: acme-par.1(open))"
+expect_closed acme-par
+expect_not_closed acme-par.1
+finish
+
+scenario "an epic bd will not close over its follow-ups is reported, not DEGRADED"
+# Only a follow-up is open, so the parent rule lets the sweep try,
+# and bd refuses an epic with any open child. That is an answer, and no re-run
+# changes it: such epics were the only thing failing the nightly on 2026-12-26.
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open "" 2026-08-06T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+E2E_EPIC_CLOSE=1
+run_sweep --apply
+expect_rc 0
+expect_says "acme-par: PRs merged ( $OWNER/api#100) but it is an epic with 1 open child issue(s) — acme-par.1(open) — close it by hand"
+expect_silent_about DEGRADED
+expect_silent_about "acme-par: CLOSED"
+expect_not_closed acme-par
+finish
+
+scenario "a child filed before the merge still holds its parent"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open "" 2026-08-04T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "acme-par: PRs merged ( $OWNER/api#100) but children still open — acme-par.1(open) — a closed parent"
+expect_not_closed acme-par
+finish
+
+scenario "one planned child holds; the follow-up beside it is named, not counted"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par in_review "" 2026-08-02T10:00:00Z
+child_row acme-par.2 acme-par open "" 2026-08-07T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "children still open — acme-par.1(in_review) — a closed parent reads as a shipped initiative; close or reparent them first (filed after it merged, so not holding it: acme-par.2(open))"
+expect_not_closed acme-par
+finish
+
+scenario "the latest of several merges is the line, not the first"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100 and api#101" in_review
+child_row acme-par.1 acme-par open "" 2026-08-07T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: part one" acme-par-one "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 101 MERGED "acme-par: part two" acme-par-two "why" 2026-08-10T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "children still open — acme-par.1(open)"
+expect_not_closed acme-par
+finish
+
+scenario "a child whose creation time is not a UTC time holds"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open "" "2026-08-06 10:00:00"
+child_row acme-par.2 acme-par open "" 2026-08-06T12:00:00+02:00
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_says "children still open — acme-par.1(open) acme-par.2(open) — a closed parent"
+expect_not_closed acme-par
+finish
+
+scenario "a merge with no time holds every child"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open "" 2026-08-06T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why"
+run_sweep --apply
+expect_rc 0
+expect_says "children still open — acme-par.1(open)"
+expect_not_closed acme-par
+finish
+
+scenario "one delivering PR without a merge time makes the last merge unknown"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100 and api#101" in_review
+child_row acme-par.1 acme-par open "" 2026-08-20T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: part one" acme-par-one "why" 2026-08-05T09:00:00Z
+pr $OWNER/api 101 MERGED "acme-par: part two" acme-par-two "why"
+run_sweep --apply
+expect_rc 0
+expect_says "children still open — acme-par.1(open)"
+expect_not_closed acme-par
+finish
+
+scenario "a dry run names the follow-ups it would leave open"
+bead acme-par 2026-08-01T00:00:00Z "delivered in api#100" in_review
+child_row acme-par.1 acme-par open "" 2026-08-06T10:00:00Z
+pr $OWNER/api 100 MERGED "acme-par: the parent's own part" acme-par-own-part "why" 2026-08-05T09:00:00Z
+run_sweep
+expect_rc 0
+expect_says "acme-par: would close — $OWNER/api#100 (follow-ups filed after it merged stay open: acme-par.1(open)) (dry run; pass --apply)"
+expect_not_closed acme-par
+finish
+
+# --- the Relied-on record -----------------------------
+# A PR body names the beads its fix took a cause from. The sweep copies that
+# onto the bead it closes, and the line never closes anything itself.
+RELIED_BODY=$'why\n\nBead: acme-aaa\nRelied-on: acme-lead1, acme-lead2.3\nTested: offline\n'
+
+scenario "the beads a merged PR relied on are recorded on the bead it closes"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+# acme-lead1 names the same PR in its own text, which is the worst case: the
+# sweep evaluates it against a PR that names it only on the Relied-on line.
+# (It is in_progress: an in_review bead in that position is MISRECORDED, exit
+# 5, which is another rule's finding and has its own scenario.)
+bead acme-lead1 2026-07-01T00:00:00Z "see api#100 for the fix built on this"
+pr $OWNER/api 100 MERGED "do the thing" some-branch "$RELIED_BODY" 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_closed acme-aaa
+expect_not_closed acme-lead1
+expect_says "acme-aaa: recorded Relied-on: acme-lead1, acme-lead2.3"
+if [ "$(head -1 "$E2E_DIR/comment-acme-aaa.txt" 2>/dev/null)" != "Relied-on: acme-lead1, acme-lead2.3" ]; then
+    fail "the comment's first line is '$(head -1 "$E2E_DIR/comment-acme-aaa.txt" 2>/dev/null)'"
+fi
+grep -q "from https://github.com/$OWNER/api/pull/100:" "$E2E_DIR/comment-acme-aaa.txt" 2>/dev/null ||
+    fail "the comment does not name the pull request it was read from"
+[ "$(grep -c '^close acme-aaa ' "$E2E_DIR/bd-calls.log")" = 1 ] || fail "the close did not run exactly once"
+awk '/^close acme-aaa /{c = NR} /^comment acme-aaa /{m = NR} END { exit !(c && m && c < m) }' "$E2E_DIR/bd-calls.log" ||
+    fail "the record was not written after the close"
+EXPECT_COMMENTS="acme-aaa "
+finish
+
+scenario "a dry run says what it would record and writes nothing"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+pr $OWNER/api 100 MERGED "do the thing" some-branch "$RELIED_BODY" 2026-08-05T09:00:00Z
+run_sweep
+expect_rc 0
+expect_says "would close"
+expect_says "acme-aaa: would record Relied-on: acme-lead1, acme-lead2.3"
+expect_not_closed acme-aaa
+finish
+
+scenario "a record bd will not take does not undo the close or degrade the run"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+pr $OWNER/api 100 MERGED "do the thing" some-branch "$RELIED_BODY" 2026-08-05T09:00:00Z
+export E2E_FAIL_COMMENT=1
+run_sweep --apply --quiet
+expect_rc 0
+expect_closed acme-aaa
+expect_says "acme-aaa: closed, but its record could not be written: Relied-on: acme-lead1, acme-lead2.3"
+expect_silent_about DEGRADED
+finish
+
+scenario "a PR that relied on nothing, or only on the bead it delivers, leaves no comment"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100"
+bead acme-bbb 2026-08-01T00:00:00Z "delivered in web#7"
+pr $OWNER/api 100 MERGED "do the thing" some-branch $'why\n\nBead: acme-aaa\nRelied-on: none\n' 2026-08-05T09:00:00Z
+pr $OWNER/web 7 MERGED "do the other thing" other-branch $'why\n\nBead: acme-bbb\nRelied-on: acme-bbb\n' 2026-08-05T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_closed acme-aaa
+expect_closed acme-bbb
+expect_silent_about "recorded"
+finish
+
+scenario "two merged PRs for one bead give one record, each bead once"
+bead acme-aaa 2026-08-01T00:00:00Z "delivered in api#100 and web#7"
+pr $OWNER/api 100 MERGED "do the thing" some-branch "$RELIED_BODY" 2026-08-05T09:00:00Z
+pr $OWNER/web 7 MERGED "do the rest" other-branch $'why\n\nBead: acme-aaa\nRelied-on: acme-lead4, acme-lead1\n' 2026-08-06T09:00:00Z
+run_sweep --apply
+expect_rc 0
+expect_closed acme-aaa
+if [ "$(head -1 "$E2E_DIR/comment-acme-aaa.txt" 2>/dev/null)" != "Relied-on: acme-lead1, acme-lead2.3, acme-lead4" ]; then
+    fail "the comment's first line is '$(head -1 "$E2E_DIR/comment-acme-aaa.txt" 2>/dev/null)'"
+fi
+EXPECT_COMMENTS="acme-aaa "
 finish
 
 echo

@@ -10,3 +10,10 @@ __pycache__/
 
 # written by `bd dolt set`; runtime noise, never team state
 .beads/dolt-config.log
+
+# The export of the issues: a local file, written by scripts/bd-export-jsonl
+# once per full sync, and never committed. It is a full export of the database:
+# in the tracker this setup grew in it passed GitHub's 100 MB file limit and
+# every push that carried it was refused. The database is the truth and syncs
+# through refs/dolt/data.
+/.beads/issues.jsonl

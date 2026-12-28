@@ -28,6 +28,15 @@ command is tokenised with shlex - which collapses a quoted argument into a
 single token, making `bd comment "... we should bd create ..."` structurally
 unable to match - and `bd`/`create` must be adjacent at a command position.
 
+It also says one rule next to a `bd create` it lets through:
+open means taken. A bead filed with no owner, below P1 and not as an epic or a
+decision is parked a week later by scripts/bd-park, unless it is a child of
+something being worked. Nobody could know that at the moment it matters, so
+the hook says it then, as context beside the command's result. It never blocks
+on it, and it stays quiet when the command shows the bead is taken: an
+assignee, P0 or P1, an epic or a decision, a deferral, or a claim in the same
+command.
+
 Fails OPEN on every error. A hook that cannot parse the command, find the
 checker or read the corpus must not stand between anyone and filing a bead.
 """
@@ -44,7 +53,23 @@ SEPARATORS = {";", "&&", "||", "|", "&", "\n"}
 WRAPPERS = {"sudo", "env", "command", "time", "nice", "nohup", "stdbuf", "exec"}
 
 
-def allow():
+GATE_NOTE = (
+    "This bead is being filed with no owner. Open means taken: a new bead stays open only when it has "
+    "an owner, is P0 or P1, or is a child of something being worked. If you are taking it, claim it now "
+    "(bd update <id> --claim). If it is a finding for later, leave it as it is: after 7 days without an "
+    "owner it is parked, which takes it out of bd ready and the open counts and keeps it in bd search, "
+    "and bd-park --take <id> brings it back. Work that is planned but not next belongs in the epic's "
+    "design field, not in child beads filed ahead.")
+URGENT = {"0", "1", "p0", "p1"}
+TAKEN_TYPES = {"epic", "decision"}
+
+
+def allow(note=""):
+    if note:
+        json.dump({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": note,
+        }}, sys.stdout)
     sys.exit(0)
 
 
@@ -135,6 +160,41 @@ def extract_title_and_description(tokens, start):
     return title, description
 
 
+def flag_value(tokens, index, names):
+    """The value of a flag at tokens[index] when it is one of names, else None."""
+    token = tokens[index]
+    for name in names:
+        if token == name:
+            return tokens[index + 1] if index + 1 < len(tokens) else ""
+        if name.startswith("--") and token.startswith(name + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def taken_at_filing(tokens, start):
+    """True when the command itself shows the new bead is not an untaken finding."""
+    if "--claim" in tokens:
+        return True  # filed and claimed in one command
+    index = start
+    while index < len(tokens):
+        token = tokens[index]
+        if token in SEPARATORS:
+            break
+        if token == "--defer" or token.startswith("--defer="):
+            return True
+        assignee = flag_value(tokens, index, ("-a", "--assignee"))
+        if assignee:
+            return True
+        priority = flag_value(tokens, index, ("-p", "--priority"))
+        if priority is not None and priority.lower() in URGENT:
+            return True
+        kind = flag_value(tokens, index, ("-t", "--type"))
+        if kind is not None and kind.lower() in TAKEN_TYPES:
+            return True
+        index += 1
+    return False
+
+
 def locate_checker():
     """Resolve the checker from BEADS_DIR only, deliberately.
 
@@ -170,22 +230,26 @@ def main():
     except ValueError:
         allow()  # unbalanced quotes: cannot tell data from code, so do not judge
 
-    if ACK_VARIABLE in command and any(
-        token.startswith(ACK_VARIABLE + "=") and not token.endswith("=0") for token in tokens
-    ):
-        allow()  # author has seen the candidates and decided
-
     start = find_bd_create(tokens)
     if start is None:
         allow()
 
+    # From here on a bead is being filed, so whatever lets it through says the
+    # filing rule as well, unless the command shows the bead is taken.
+    note = "" if taken_at_filing(tokens, start) else GATE_NOTE
+
+    if ACK_VARIABLE in command and any(
+        token.startswith(ACK_VARIABLE + "=") and not token.endswith("=0") for token in tokens
+    ):
+        allow(note)  # author has seen the candidates and decided
+
     title, description = extract_title_and_description(tokens, start)
     if not title:
-        allow()
+        allow(note)
 
     checker = locate_checker()
     if checker is None:
-        allow()
+        allow(note)
 
     try:
         completed = subprocess.run(
@@ -193,10 +257,10 @@ def main():
             capture_output=True, text=True, timeout=25, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        allow()
+        allow(note)
 
     if completed.returncode != 1 or not completed.stdout.strip():
-        allow()
+        allow(note)
 
     deny(
         "STOP - this bead may already exist.\n\n"

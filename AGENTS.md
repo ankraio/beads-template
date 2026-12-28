@@ -20,8 +20,9 @@ bd ready              # Find available work
 bd show <id>          # View issue details
 bd update <id> --claim  # Claim work atomically
 bd close <id>         # Complete work
-bd dolt push          # Push beads data to remote
 ```
+
+Never run `bd dolt push` or `bd dolt pull` by hand: the session hooks own sync.
 
 ## Non-Interactive Shell Commands
 
@@ -101,9 +102,11 @@ local copy, or teammates' agents drift apart.
 sweep that stopped succeeding, bd version drift against the CI pin, an unpinned
 Homebrew formula, recent Dolt sync failures, a sync hook that has not succeeded
 on this machine in a week, an installed hook that is not the copy `templates/`
-ships, an export fork, a stalled `in_review` backlog, and a machine running an
-out-of-date setup. Report-only, always exits 0, wired into SessionStart with
-`--quiet`; `--json` for machine use.
+ships, an export fork, a machine running an out-of-date setup, and a checkout
+the sync hook has not been able to push for a day. Report-only, always exits 0,
+wired into SessionStart with `--quiet`; `--json` for machine use. The backlog
+sizes are targets, not findings: `--targets` measures them, and `bd-hygiene`
+runs it once a day and logs the values.
 
 It exists because everything else here is fail-soft, so a broken tracker looks
 exactly like a healthy one — and it runs **outside** GitHub Actions on purpose:

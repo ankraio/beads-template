@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/bd-find, with scripts/testdata/fake-bd-find on PATH
+# as bd. No tracker, no network.
+#
+# What they pin, in order of what would hurt most if it broke:
+#   1. it never writes: every call it makes is a select
+#   2. what the tracker knows is found wherever it is: every status, closed and
+#      parked included, every text field and the comments, every word
+#      somewhere in the bead, as a substring, any case, and the id
+#   3. a bead is shown as it is now: the live re-read wins over the cache, a
+#      deleted bead is left out, and a corrected bead shows its correction
+#   4. the cache stays current: a full read the first time and once a week,
+#      then only what changed since the last run, and --refresh on demand
+#   5. a failure says what it is: a failed live read or a failed refresh
+#      falls back to the cache with a note, and no cache at all is exit 1
+#
+# Run: scripts/test-bd-find
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+FIND="$SCRIPT_DIR/bd-find"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+mkdir -p "$TMP/bin"
+cp "$SCRIPT_DIR/testdata/fake-bd-find" "$TMP/bin/bd"
+chmod +x "$TMP/bin/bd"
+unset BEADS_DIR FAKE_FIND_FAIL
+export BD_BIN="$TMP/bin/bd" FAKE_FIND_DB="$TMP/db.json" FAKE_FIND_CALLS="$TMP/calls.log"
+export BD_FIND_CACHE="$TMP/cache/find.json" BD_HEAD_TODAY=2026-12-08 FAKE_FIND_NOW=2026-12-08T10:00:00Z
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+is() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "wanted [$2] got [$3]"; }
+has() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "missing: $2 in: $3" ;; esac; }
+lacks() { case "$3" in *"$2"*) fail "$1" "unexpected: $2" ;; *) pass "$1" ;; esac; }
+mode() { python3 -c 'import os,sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$1"; }
+calls() { tr '\n' '|' < "$FAKE_FIND_CALLS"; }
+ids() { grep -E '^[a-z][a-z0-9.-]*  ' | awk '{print $1}' | tr '\n' ' '; }
+run() { : >"$FAKE_FIND_CALLS"; OUT=$("$FIND" "$@" 2>"$TMP/err"); CODE=$?; ERR=$(cat "$TMP/err"); }
+# edit <python statements>: change the fixture; `db` is the parsed file, `bead(id)` one issue
+edit() {
+    python3 - "$FAKE_FIND_DB" "$1" <<'EDIT'
+import json, sys
+path, code = sys.argv[1], sys.argv[2]
+db = json.load(open(path))
+def bead(issue_id):
+    return next(row for row in db["issues"] if row["id"] == issue_id)
+exec(code)
+json.dump(db, open(path, "w"))
+EDIT
+}
+
+# today is 2026-12-08, now 10:00 UTC
+#   ank-a      open     zebra in the title                      ranks first
+#   ank-b      open     zebra in the description, newest        second; a comment says stripes
+#   ank-c      open     zebra in the description, older         third
+#   ank-d      open     zebra only in a comment                 fourth, with the comment shown
+#   ank-e      closed   giraffe neck, a close reason            the closed one
+#   ank-f      parked   giraffe spots                           the parked one
+#   ank-g      open     giraffe legs                            the open one
+#   ank-h      closed   okapi, no close reason
+#   ank-i      open     Forked tracker                          substring and case
+#   ank-j      open     names ank-e in its description          found by the id
+#   ank-k      open     two Now known lines over the lynx text  the correction
+#   ank-l      deferred notes and design carry the words
+cat >"$FAKE_FIND_DB" <<'SEED'
+{"issues": [
+ {"id": "ank-a", "status": "open", "priority": 2, "issue_type": "task", "title": "The zebra crossing is slow", "description": "about the crossing", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-01T09:00:00Z", "closed_at": null},
+ {"id": "ank-b", "status": "open", "priority": 1, "issue_type": "bug", "title": "Crossing times", "description": "a zebra stops the traffic", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-20T09:00:00Z", "updated_at": "2026-12-07T09:00:00Z", "closed_at": null},
+ {"id": "ank-c", "status": "open", "priority": 3, "issue_type": "task", "title": "Traffic report", "description": "one zebra, two cars", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-10T09:00:00Z", "updated_at": "2026-12-01T09:00:00Z", "closed_at": null},
+ {"id": "ank-d", "status": "open", "priority": 2, "issue_type": "task", "title": "Gate log", "description": "nothing here", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-11T09:00:00Z", "updated_at": "2026-12-03T09:00:00Z", "closed_at": null},
+ {"id": "ank-e", "status": "closed", "priority": 2, "issue_type": "bug", "title": "Giraffe neck too long", "description": "measured twice", "notes": "", "design": "", "close_reason": "The neck was never long: the ruler was wrong\nsecond line", "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-28T09:00:00Z", "closed_at": "2026-11-28T09:00:00Z"},
+ {"id": "ank-f", "status": "parked", "priority": 3, "issue_type": "task", "title": "Giraffe spots", "description": "count them", "notes": "", "design": "", "close_reason": "", "created_at": "2026-10-01T09:00:00Z", "updated_at": "2026-11-15T09:00:00Z", "closed_at": null},
+ {"id": "ank-g", "status": "open", "priority": 2, "issue_type": "task", "title": "Giraffe legs", "description": "four of them", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-05T09:00:00Z", "updated_at": "2026-11-30T09:00:00Z", "closed_at": null},
+ {"id": "ank-h", "status": "closed", "priority": 2, "issue_type": "task", "title": "Okapi sighting", "description": "", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-02T09:00:00Z", "closed_at": "2026-11-02T09:00:00Z"},
+ {"id": "ank-i", "status": "open", "priority": 2, "issue_type": "bug", "title": "Forked tracker after a pull", "description": "", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-01T09:00:00Z", "closed_at": null},
+ {"id": "ank-j", "status": "open", "priority": 2, "issue_type": "task", "title": "Follow-up", "description": "see ank-e for the neck", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-29T09:00:00Z", "updated_at": "2026-11-29T09:00:00Z", "closed_at": null},
+ {"id": "ank-k", "status": "open", "priority": 1, "issue_type": "bug", "title": "Night outage", "description": "Now known (2026-12-05): the cause was the kernel\nNow known (2026-12-02): the cause was the proxy\n\nThe lynx cable was cut, we think.", "notes": "", "design": "", "close_reason": "", "created_at": "2026-11-25T09:00:00Z", "updated_at": "2026-12-05T09:00:00Z", "closed_at": null},
+ {"id": "ank-l", "status": "deferred", "priority": 2, "issue_type": "task", "title": "Later work", "description": "", "notes": "the heron nests in spring", "design": "heron count by drone", "close_reason": "", "created_at": "2026-11-01T09:00:00Z", "updated_at": "2026-11-01T09:00:00Z", "closed_at": null}
+],
+"comments": [
+ {"id": 1, "issue_id": "ank-b", "created_at": "2026-12-06T09:00:00Z", "text": "it had stripes"},
+ {"id": 2, "issue_id": "ank-d", "created_at": "2026-12-03T09:00:00Z", "text": "the zebra was seen near the gate at dawn"},
+ {"id": 3, "issue_id": "ank-c", "created_at": "2026-12-02T09:00:00Z", "text": "nothing new"}
+]}
+SEED
+
+echo "--- usage"
+run; is "no words is a usage error" 2 "$CODE"
+has "and says what is missing" "at least one word" "$ERR"
+run zebra --limit 0; is "a limit of 0 is a usage error" 2 "$CODE"
+run zebra --limit; is "a limit with no value is a usage error" 2 "$CODE"
+run zebra --bogus; is "an unknown option is a usage error" 2 "$CODE"
+run --help; is "--help is not an error" 0 "$CODE"
+has "and prints the usage" "bd-find <word>" "$OUT"
+[ ! -e "$BD_FIND_CACHE" ] && pass "a usage error reads nothing and writes no cache" || fail "a usage error reads nothing and writes no cache" "cache exists"
+
+echo "--- the first run reads everything"
+run zebra
+is "found" 0 "$CODE"
+is "the first run reads the whole tracker, then the shown beads live" \
+   "now|issues-full|comments-full|live ank-a,ank-b,ank-c,ank-d|" "$(calls)"
+has "and says it is building the cache" "reading the whole tracker" "$ERR"
+[ -f "$BD_FIND_CACHE" ] && pass "the cache is written" || fail "the cache is written" "no file"
+is "the cache file is private" 600 "$(mode "$BD_FIND_CACHE")"
+is "its directory is private" 700 "$(mode "$TMP/cache")"
+
+echo "--- ranking and matching"
+is "title first, then descriptions newest first, then a comment-only match" "ank-a ank-b ank-c ank-d " "$(printf '%s\n' "$OUT" | ids)"
+has "the count and the statuses" "4 beads hold every one of: zebra (4 open)" "$OUT"
+has "a comment-only match shows the comment" "comment 2026-12-03: the zebra was seen near the gate at dawn" "$OUT"
+has "and says where it matched" "matched in: comments" "$OUT"
+has "a description match says so" "matched in: description" "$OUT"
+run zebra stripes
+is "every word must be in the bead, in any field" "ank-b " "$(printf '%s\n' "$OUT" | ids)"
+has "the fields are named in a fixed order" "matched in: description, comments" "$OUT"
+run zebra elephant; is "a word no bead has finds nothing" 3 "$CODE"
+has "and says so" "no bead holds every one of: zebra, elephant" "$OUT"
+run FORK; is "a word matches as a substring, in any case" "ank-i " "$(printf '%s\n' "$OUT" | ids)"
+run "zebra Zebra"; has "a quoted pair is two words, and a repeat counts once" "every one of: zebra (4 open)" "$OUT"
+run heron; is "notes and design are searched" "ank-l " "$(printf '%s\n' "$OUT" | ids)"
+has "and named" "matched in: notes, design" "$OUT"
+
+echo "--- every status"
+run giraffe
+is "open, parked and closed beads are all found" "ank-e ank-f ank-g " "$(printf '%s\n' "$OUT" | ids | tr ' ' '\n' | sort | tr '\n' ' ')"
+has "the breakdown names each status" "(1 open, 1 parked, 1 closed)" "$OUT"
+has "a closed bead shows the first line of its close reason" "closed: The neck was never long: the ruler was wrong" "$OUT"
+lacks "and only the first line" "second line" "$OUT"
+has "and when it was filed and closed" "filed 37d ago, closed 10d ago" "$OUT"
+run giraffe --status active; is "active leaves the closed bead out" "ank-f ank-g " "$(printf '%s\n' "$OUT" | ids | tr ' ' '\n' | sort | tr '\n' ' ')"
+run giraffe --status parked; is "a status name keeps only that status" "ank-f " "$(printf '%s\n' "$OUT" | ids)"
+run giraffe --status in_review; is "a status with no match finds nothing" 3 "$CODE"
+has "and names the status" "no bead with status in_review holds" "$OUT"
+run okapi; has "a closed bead with no reason says so" "closed with no reason given" "$OUT"
+
+echo "--- ids and corrections"
+run ank-e
+is "an id finds the bead first, then the beads that name it" "ank-e ank-j " "$(printf '%s\n' "$OUT" | ids)"
+has "the bead itself matched on its id" "matched in: id" "$OUT"
+run lynx
+has "a corrected bead shows its newest correction" "Now known (2026-12-05): the cause was the kernel" "$OUT"
+lacks "and not the older one" "the cause was the proxy" "$OUT"
+run lynx --json
+is "the JSON carries every correction" "2026-12-05 2026-12-02" "$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(" ".join(n["date"] for n in json.load(sys.stdin)["results"][0]["now_known"]))')"
+
+echo "--- limit and JSON"
+run zebra --limit 2
+is "the limit caps what is shown" "ank-a ank-b " "$(printf '%s\n' "$OUT" | ids)"
+has "and says the rest exist" "4 beads hold every one of: zebra (4 open); the best 2 below" "$OUT"
+is "only the shown beads are read live" "live ank-a,ank-b" "$(grep '^live' "$FAKE_FIND_CALLS")"
+run giraffe --json
+is "JSON exits 0 when found" 0 "$CODE"
+is "the JSON shape" "3 1 1 1 True 0 None id,status,priority,title,score,matched,created_at,updated_at,closed_at,close_reason,now_known,comment" \
+   "$(printf '%s' "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); b=d["by_status"]; print(d["count"], b["open"], b["parked"], b["closed"], d["live"], d["gone"], d["note"], ",".join(d["results"][0]))')"
+run elephant --json; is "JSON exits 3 when nothing is found" 3 "$CODE"
+is "with an empty list" "0 []" "$(printf '%s' "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["count"], d["results"])')"
+
+echo "--- the cache stays current"
+run zebra
+is "a later run reads only what changed since the last one, from two hours before it" \
+   "now|issues-delta 2026-12-08 08:00:00|comments-delta 2026-12-08 08:00:00|live ank-a,ank-b,ank-c,ank-d|" "$(calls)"
+lacks "and does not announce a full read" "reading the whole tracker" "$ERR"
+edit 'db["issues"].append(dict(bead("ank-g"), id="ank-m", title="A walrus on the ice", created_at="2026-12-08T10:30:00Z", updated_at="2026-12-08T10:30:00Z"))'
+export FAKE_FIND_NOW=2026-12-08T11:00:00Z
+run walrus; is "a bead filed since the last run is found" "ank-m " "$(printf '%s\n' "$OUT" | ids)"
+edit 'db["comments"].append({"id": 4, "issue_id": "ank-g", "created_at": "2026-12-08T10:45:00Z", "text": "a manatee was seen"})'
+run manatee; is "a comment written since the last run is found" "ank-g " "$(printf '%s\n' "$OUT" | ids)"
+edit 'bead("ank-c")["title"] = "Traffic report, narwhal edition"'
+run narwhal; is "a change that did not move updated_at is not in a delta" 3 "$CODE"
+run narwhal --refresh
+is "--refresh reads everything again and finds it" "ank-c " "$(printf '%s\n' "$OUT" | ids)"
+has "--refresh is a full read" "issues-full" "$(calls)"
+run zebra; has "the run after a full read is a delta again" "issues-delta 2026-12-08 09:00:00" "$(calls)"
+export FAKE_FIND_NOW=2026-12-15T11:00:00Z BD_HEAD_TODAY=2026-12-15
+run zebra; has "a week after the last full read, it reads everything again" "issues-full" "$(calls)"
+printf 'not json' >"$BD_FIND_CACHE"
+run zebra; is "a cache that cannot be read is rebuilt" "0 issues-full" "$CODE $(grep -o 'issues-full' "$FAKE_FIND_CALLS")"
+
+echo "--- a bead is shown as it is now"
+edit 'bead("ank-g").update(status="closed", close_reason="superseded by ank-m", closed_at="2026-12-15T09:00:00Z")'
+run giraffe legs
+has "the live read wins over a cache that missed the change" "ank-g  closed" "$OUT"
+has "and shows the close reason it has now" "closed: superseded by ank-m" "$OUT"
+edit 'db["issues"] = [row for row in db["issues"] if row["id"] != "ank-f"]'
+run giraffe spots; is "a bead the tracker no longer has is not shown" 3 "$CODE"
+has "and the note says why" "1 bead the cache still held no longer exists in the tracker and is left out" "$OUT"
+run giraffe --status all --json
+is "the JSON counts it as gone" "1" "$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["gone"])')"
+
+echo "--- failures"
+export FAKE_FIND_FAIL=live
+run zebra; is "a failed live read still answers" 0 "$CODE"
+has "from the cache, and says so" "Note: the live read of these beads failed" "$OUT"
+export FAKE_FIND_FAIL=all
+run zebra; is "bd failing with a cache to fall back on still answers" 0 "$CODE"
+has "and says how old the cache is" "Note: bd could not be read (Error: fake now read failed); this is the cache as of 2026-12-15 11:00:00 UTC" "$OUT"
+# The beads read succeeds and the comments read fails: nothing of the half
+# that worked may show up, in this answer or in the file.
+edit 'db["issues"].append(dict(bead("ank-a"), id="ank-n", title="An ibis at the pond", updated_at="2026-12-15T10:30:00Z"))'
+export FAKE_FIND_FAIL=comments
+before=$(shasum <"$BD_FIND_CACHE")
+run ibis; is "a refresh that fails half way answers from the cache as it was" 3 "$CODE"
+has "and says bd could not be read" "Note: bd could not be read" "$OUT"
+is "and leaves the cache file as it was" "$before" "$(shasum <"$BD_FIND_CACHE")"
+export FAKE_FIND_FAIL=all BD_FIND_CACHE="$TMP/none/find.json"
+run zebra; is "bd failing with no cache is exit 1" 1 "$CODE"
+has "and says there is nothing to fall back on" "no search cache to fall back on" "$ERR"
+[ ! -e "$BD_FIND_CACHE" ] && pass "and writes no cache" || fail "and writes no cache" "a cache was written"
+unset FAKE_FIND_FAIL
+export BD_FIND_CACHE="$TMP/cache/find.json"
+run ibis; is "the next refresh that works picks up what the failed one missed" "ank-n " "$(printf '%s\n' "$OUT" | ids)"
+
+echo "--- one cache per tracker"
+# Without BD_FIND_CACHE the cache is named for the tracker, so a run from a
+# subdirectory and a run with BEADS_DIR naming the same .beads share one file.
+mkdir -p "$TMP/ws/.beads" "$TMP/ws/repo/sub" "$TMP/home"
+key_from() { (cd "$1" && env -u BD_FIND_CACHE HOME="$TMP/home" ${2:+BEADS_DIR="$2"} "$FIND" zebra >/dev/null 2>&1; ls "$TMP/home/.cache/bd-find" | tr '\n' ' '); }
+first=$(key_from "$TMP/ws/repo/sub")
+is "a run below the tracker names its cache for the tracker" "$first" "$(key_from "$TMP/ws" "$TMP/ws/.beads")"
+is "and the second run reused it" 1 "$(ls "$TMP/home/.cache/bd-find" | wc -l | tr -d ' ')"
+BD_FIND_FULL_DAYS=soon run zebra; is "a full-read interval that is not a number falls back to a week" 0 "$CODE"
+
+echo "--- it never writes"
+: >"$TMP/all-calls.log"
+for words in zebra "giraffe --status active" "ank-e --json" "lynx --refresh"; do
+    # shellcheck disable=SC2086
+    run $words; cat "$FAKE_FIND_CALLS" >>"$TMP/all-calls.log"
+done
+is "every call is one of the reads it models" "" "$(grep -vE '^(now|issues-full|issues-delta .*|comments-full|comments-delta .*|live .*)$' "$TMP/all-calls.log")"
+
+echo
+if [ "$FAILED" -eq 0 ]; then echo "test-bd-find: all passed"; else echo "test-bd-find: $FAILED failed"; exit 1; fi

@@ -44,6 +44,17 @@ class RecoveryTests(unittest.TestCase):
             self.git(repo, 'remote', 'add', 'origin', str(self.remote))
         self.git(self.remote, 'config', 'receive.maxInputSize', '1m')
         self.git(self.remote, 'config', 'receive.unpackLimit', '0')
+        # Git starts `git maintenance run --auto --detach` after every commit
+        # and every push it receives, and that process outlives the command
+        # that started it. One test left eight of them behind, six in
+        # remote.git, while the next line read the repository or tearDown
+        # removed it: `Directory not empty: 'remote.git'` on main twice on
+        # 2026-11-30, and `git fsck --full` exit 68 (a pack and its reverse
+        # index, the files a repack replaces) on 2026-11-04.
+        for repo in (self.remote, self.repo, self.cache):
+            self.git(repo, 'config', 'maintenance.auto', 'false')
+            self.git(repo, 'config', 'gc.auto', '0')
+        self.git(self.remote, 'config', 'receive.autogc', 'false')
         (self.cache / 'manifest').write_text('synthetic baseline\n')
         self.git(self.cache, 'add', '.')
         self.git(self.cache, 'commit', '-qm', 'base')
@@ -65,6 +76,30 @@ class RecoveryTests(unittest.TestCase):
     def git(self, repo, *args):
         result = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True)
         return result.stdout.decode().strip()
+
+    def test_fixture_leaves_no_git_process_behind(self):
+        # A commit, and a whole recovery run with the pushes the remote
+        # receives: none may start background maintenance in a directory
+        # tearDown removes.
+        trace = self.root / 'git-trace2.jsonl'
+        with patch.dict(os.environ, {'GIT_TRACE2_EVENT': str(trace)}):
+            (self.repo / 'note').write_text('a commit in the workspace repository\n')
+            self.git(self.repo, 'add', 'note')
+            self.git(self.repo, 'commit', '-qm', 'a commit')
+            self.published_replacement()
+        if not trace.exists():
+            self.skipTest('this Git writes no trace2 events')
+        started = []
+        for line in trace.read_text().splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get('event') == 'start':
+                started.append(' '.join(event.get('argv', [])))
+        self.assertTrue(any(' push ' in f' {argv} ' for argv in started), 'the trace recorded nothing')
+        background = [argv for argv in started if ' maintenance ' in f' {argv} ' or ' gc ' in f' {argv} ']
+        self.assertEqual(background, [])
 
     def plan(self):
         recovery.make_plan(self.repo, self.cache, self.source_ref, self.journal)

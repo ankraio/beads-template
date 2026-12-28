@@ -20,11 +20,19 @@
 # ones, and this host's bd is pointed at the socket. The wrapper also rewrites
 # bd's pid and port files on every start so `bd dolt status` stays truthful.
 #
+# The agent runs as ProcessType Interactive. With no type launchd throttles a
+# job's CPU and I/O lightly, and every bd command a person or an agent waits for
+# is work this server does. A host installed before that needs `install` once
+# more, with --no-local-env if it had that: `restart` does not read the plist
+# again.
+#
 # Usage:
 #   bd-dolt-server install [--host ADDR] [--port N] [--no-local-env]
-#       ADDR defaults to 0.0.0.0 (loopback plus the tailnet; root is
+#       ADDR defaults to the address the agent already serves, else
+#       0.0.0.0 (loopback plus the tailnet; root is
 #       localhost-only, remote clients authenticate as a named user).
-#       N defaults to the port bd already uses here (.beads/dolt-server.port).
+#       N defaults to the port the agent already serves, else the port bd
+#       uses here (.beads/dolt-server.port).
 #       Writes BEADS_DOLT_SERVER_SOCKET into <ws>/.claude/settings.local.json
 #       (env block) and <ws>/.envrc unless --no-local-env.
 #   bd-dolt-server status
@@ -56,8 +64,16 @@ PORTF="$REPO/.beads/dolt-server.port"
 LABEL="io.beads.dolt.$WS_NAME"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/.claude/logs/beads-dolt-server-$WS_NAME.log"
-HOST=0.0.0.0
-PORT=$(tr -dc '0-9' < "$PORTF" 2>/dev/null); [ -n "$PORT" ] || PORT=3307
+# The address and port this agent already serves, so a reinstall moves neither.
+served() { sed -n "s/.* sql-server .*-$1 '\([^']*\)'.*/\1/p" "$PLIST" 2>/dev/null | head -1; }
+HOST=$(served H); [ -n "$HOST" ] || HOST=0.0.0.0
+# With no agent yet the port comes from bd's port file. Not the file first: a
+# bd without the socket overwrites it with the port of a server it tried to
+# start (on one host, a port far from the one the server listened on), and a
+# reinstall would have moved the server there.
+PORT=$(served P)
+[ -n "$PORT" ] || PORT=$(cat "$PORTF" 2>/dev/null | tr -dc '0-9')
+[ -n "$PORT" ] || PORT=3307
 LOCAL_ENV=1
 ACTION=${1:-status}; shift || true
 while [ $# -gt 0 ]; do
@@ -65,7 +81,7 @@ while [ $# -gt 0 ]; do
         --host) HOST=$2; shift 2 ;;
         --port) PORT=$2; shift 2 ;;
         --no-local-env) LOCAL_ENV=0; shift ;;
-        -h|--help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "bd-dolt-server: unknown option $1" >&2; exit 1 ;;
     esac
 done
@@ -121,6 +137,22 @@ case "$ACTION" in
         echo "tcp: $(cat "$PORTF" 2>/dev/null || echo '?') $(listening 127.0.0.1 "$(cat "$PORTF" 2>/dev/null || echo 0)" && echo listening || echo closed)"
         for p in $(server_pids); do echo "process: $(ps -o pid=,etime=,args= -p "$p" | cut -c1-110)"; done
         echo "local env: $(grep -c BEADS_DOLT_SERVER_SOCKET "$WS/.claude/settings.local.json" 2>/dev/null || echo 0) in settings.local.json, $(grep -c BEADS_DOLT_SERVER_SOCKET "$WS/.envrc" 2>/dev/null || echo 0) in .envrc"
+        # A launchd job that runs bd needs the socket as much as a session
+        # does, and gets only what its own command exports. On 2026-12-01 the
+        # boot-time run of a job that exported BEADS_DIR alone started bd's own
+        # server on the data directory, which locked the agent out for twelve
+        # minutes. Report only: the fix is the job's installer.
+        if [ -f "$PLIST" ] || launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+            unsafe=$(python3 -I "$SCRIPT_DIR/bd_launchd.py" check "$REPO" "$HOME/Library/LaunchAgents"); rc=$?
+            case $rc in
+                0) echo "launchd jobs: every job that runs a script from $REPO/scripts with BEADS_DIR exports BEADS_DOLT_*" ;;
+                3) echo "launchd jobs: $(printf '%s\n' "$unsafe" | wc -l | tr -d ' ') run bd without the socket; at boot bd can start its own server and lock this one out:"
+                   printf '%s\n' "$unsafe" | while IFS=$'\t' read -r plist script reason; do
+                       echo "  $plist: $reason (reinstall: $script --install-launchd)"
+                   done ;;
+                *) echo "launchd jobs: not checked ($SCRIPT_DIR/bd_launchd.py check exited $rc)" ;;
+            esac
+        fi
         cd "$REPO" && BEADS_DIR="$REPO/.beads" bd dolt status 2>/dev/null | sed 's/^/bd: /' | head -3
         ;;
     restart)
@@ -164,6 +196,7 @@ case "$ACTION" in
   <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$LOG</string>
   <key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>

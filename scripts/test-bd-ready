@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/bd-ready. bd is a fake that runs `bd sql` on a
+# scratch Dolt database (so the query itself is tested, not a canned answer)
+# and records every other call. No tracker, no network. Needs dolt.
+#
+# What they pin:
+#   1. the rules of `bd ready` 1.1.0: what is listed, in which order, and the
+#      count behind "Showing N of M"
+#   2. the filters it answers itself
+#   3. everything else becomes `bd ready` with the same arguments: an option it
+#      does not know, a value it will not put in a query, an empty answer,
+#      wisps, and a failed query
+#
+# Run: scripts/test-bd-ready
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+READY="$SCRIPT_DIR/bd-ready"
+command -v dolt >/dev/null 2>&1 || { echo "test-bd-ready: dolt is not on PATH" >&2; exit 1; }
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/db" "$TMP/home"
+export HOME="$TMP/home" DOLT_ROOT_PATH="$TMP/home" FAKE_DB="$TMP/db" FAKE_CALLS="$TMP/calls"
+dolt config --global --add user.name test >/dev/null
+dolt config --global --add user.email test@example.invalid >/dev/null
+dolt config --global --add metrics.disabled true >/dev/null
+
+cat >"$TMP/bd" <<'BD'
+#!/usr/bin/env bash
+if [ "$1" = sql ]; then
+    echo sql >>"$FAKE_CALLS"
+    [ -z "${FAKE_SQL_FAIL:-}" ] || { echo "Error: fake sql failed" >&2; exit 1; }
+    cd "$FAKE_DB" && dolt sql -r json -q "$2" | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin).get("rows", [])))'
+else
+    echo "$*" >>"$FAKE_CALLS"
+    echo "REAL $*"
+    exit 7
+fi
+BD
+chmod +x "$TMP/bd"
+export BD_BIN="$TMP/bd"
+
+(cd "$TMP/db" && dolt init >/dev/null && dolt sql >/dev/null <<'SQL'
+create table issues (id varchar(64) primary key, title varchar(500), status varchar(32) default 'open',
+  priority int default 2, issue_type varchar(32) default 'task', assignee varchar(255), pinned tinyint default 0,
+  is_blocked tinyint not null default 0, ephemeral tinyint default 0, defer_until datetime, created_at datetime);
+create table dependencies (issue_id varchar(64), depends_on_issue_id varchar(64), type varchar(32));
+create table labels (issue_id varchar(64), label varchar(255));
+create table wisps (id varchar(64) primary key);
+insert into issues (id, title, priority, issue_type, assignee, created_at) values
+  ('t-old',  'older P1',  1, 'task',    null, '2026-01-01'),
+  ('t-new',  'newer P1',  1, 'bug',     '',   '2026-02-01'),
+  ('t-top',  'the P0',    0, 'epic',    null, '2025-01-01'),
+  ('t-kid',  'a child',   2, 'feature', 'ann', '2026-01-01'),
+  ('t-twin', 'same time', 2, 'task',    null, '2026-01-01');
+insert into issues (id, title, status, created_at) values
+  ('x-closed', 'closed', 'closed', '2026-01-01'), ('x-prog', 'in progress', 'in_progress', '2026-01-01'),
+  ('x-parked', 'parked', 'parked', '2026-01-01');
+insert into issues (id, title, pinned, is_blocked, ephemeral, issue_type, created_at) values
+  ('x-pinned', 'pinned', 1, 0, 0, 'task', '2026-01-01'), ('x-blocked', 'blocked', 0, 1, 0, 'task', '2026-01-01'),
+  ('x-eph', 'ephemeral', 0, 0, 1, 'task', '2026-01-01'), ('x-gate', 'gate', 0, 0, 0, 'gate', '2026-01-01'),
+  ('x-agent', 'agent', 0, 0, 0, 'agent', '2026-01-01');
+insert into issues (id, title, defer_until, created_at) values
+  ('x-defer', 'deferred', '2999-01-01', '2026-01-01'), ('t-due', 'defer date passed', '2020-01-01', '2025-01-01');
+insert into issues (id, title, created_at) values ('x-dkid', 'child of a deferred parent', '2026-01-01');
+insert into dependencies values ('t-kid', 't-top', 'parent-child'), ('x-dkid', 'x-defer', 'parent-child'),
+  ('t-twin', 'x-closed', 'parent-child'), ('t-old', 't-top', 'related'), ('t-kid', 'x-closed', 'parent-child');
+insert into labels values ('t-old', 'area:ops'), ('t-new', 'area:ops'), ('t-new', 'needs-human'), ('t-kid', 'area:web');
+SQL
+) || { echo "test-bd-ready: could not build the scratch database" >&2; exit 1; }
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+is() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "wanted [$2] got [$3]"; }
+has() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "missing: $2 in: $3" ;; esac; }
+run() { : >"$FAKE_CALLS"; OUT=$("$READY" "$@" 2>"$TMP/err"); CODE=$?; ERR=$(cat "$TMP/err"); }
+ids() { printf '%s\n' "$OUT" | sed -n 's/^○ \([^ ]*\) .*/\1/p' | tr '\n' ' '; }
+
+echo "what is ready"
+run
+is "only ready beads, by priority, then newest, then id" "t-top t-new t-old t-kid t-twin t-due " "$(ids)"
+is "exit 0" 0 "$CODE"
+is "one query and nothing else" sql "$(cat "$FAKE_CALLS")"
+has "a bug is tagged" "○ t-new ● P1 [bug] newer P1" "$OUT"
+has "a feature is not, and the epic it belongs to is named" "○ t-kid ● P2 a child ← the P0" "$OUT"
+has "a task has no tag, a parent that is no epic is not named" "○ t-twin ● P2 same time
+" "$OUT"
+has "the footer counts them" "Ready: 6 issues with no active blockers" "$OUT"
+case "$OUT" in *Showing*) fail "a whole list is not called cut off" "$OUT" ;; *) pass "a whole list is not called cut off" ;; esac
+
+echo "filters"
+run -n 2; is "--limit" "t-top t-new " "$(ids)"
+has "and says how many there are" "Showing 2 of 6 ready issues" "$OUT"
+run --limit 0; is "--limit 0 is all of them" "t-top t-new t-old t-kid t-twin t-due " "$(ids)"
+run -p 0; is "priority 0 is a filter, not an unset one" "t-top " "$(ids)"
+run --priority=1 -n 1; has "the count follows the filter" "Showing 1 of 2 ready issues" "$OUT"
+run -t bug; is "--type" "t-new " "$(ids)"
+run -a ann; is "--assignee" "t-kid " "$(ids)"
+run -u; is "--unassigned: null and empty" "t-top t-new t-old t-twin t-due " "$(ids)"
+run -l area:ops; is "--label" "t-new t-old " "$(ids)"
+run -l area:ops,needs-human; is "two labels: both" "t-new " "$(ids)"
+run -l area:ops --exclude-label needs-human; is "--exclude-label" "t-old " "$(ids)"
+
+echo "everything else is bd ready"
+for args in "--json" "--claim" "--parent t-top" "-s oldest" "-t mr" "-n nope" "-n -1" "--prio 1" "stray"; do
+    # shellcheck disable=SC2086
+    run $args
+    is "$args" "REAL ready $args|7|ready $args" "$OUT|$CODE|$(cat "$FAKE_CALLS")"
+done
+run -l "it's"; is "a value with a quote never reaches a query" "ready -l it's" "$(cat "$FAKE_CALLS")"
+run -a 'back\slash'; is "nor one with a backslash" 'ready -a back\slash' "$(cat "$FAKE_CALLS")"
+run -l nobody -n 3; is "nothing ready: bd says so" "REAL ready -l nobody -n 3" "$OUT"
+FAKE_SQL_FAIL=1 run -n 3
+is "a failed query" "REAL ready -n 3" "$OUT"
+has "and says why" "its own query failed (Error: fake sql failed); running bd ready" "$ERR"
+(cd "$TMP/db" && dolt sql -q "insert into wisps values ('w-1')" >/dev/null)
+run -n 3; is "a tracker with wisps" "REAL ready -n 3" "$OUT"
+
+[ "$FAILED" = 0 ] && echo "all passed" || { echo "$FAILED failed"; exit 1; }

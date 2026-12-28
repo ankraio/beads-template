@@ -50,9 +50,14 @@ jobs:
       - name: Syntax
         run: |
           set -e
-          # Two of the scripts are Python without a .py suffix: go by shebang.
-          for f in scripts/bd-* scripts/beads-precreate-guard.py; do
-            if head -1 "$f" | grep -q python; then python3 -m py_compile "$f"; else bash -n "$f"; fi
+          # Some of the scripts are Python without a .py suffix: go by shebang.
+          # bd_launchd.py and bd_head.py are modules other scripts import, so
+          # they have a suffix and no shebang: go by the suffix too.
+          for f in scripts/bd-* scripts/bd_launchd.py scripts/bd_head.py scripts/beads-precreate-guard.py; do
+            case "$f" in
+              *.py) python3 -m py_compile "$f" ;;
+              *) if head -1 "$f" | grep -q python; then python3 -m py_compile "$f"; else bash -n "$f"; fi ;;
+            esac
           done
           sh -n templates/beads-sync.sh
           jq empty templates/workspace-settings.json
