@@ -1,0 +1,303 @@
+#!/usr/bin/env -S python3 -I
+"""bd-correct: put a correction at the top of a bead, where it gets read.
+
+When a later read finds that a bead's title or description is wrong, the
+correction has been going into a comment at the bottom and the top has stayed
+as filed: 59 of 60 sampled beads (a review of one tracker on 2026-11-30). The top
+is what `bd search` prints and what a cut `bd show` keeps, so the wrong claim
+is what the next agent starts from.
+
+There was no cheap way to do the right thing. `bd update --description` takes
+the WHOLE description, so fixing one sentence meant resending five kilobytes
+and trusting nothing was lost. This does the three writes as one move:
+
+    bd-correct acme-4f2k "The cause is one full disk, \\
+        not browser updates. The longer SSH retry was vetoed on 2026-08-31." \\
+        --title "The nightly export fails when the disk is full" \\
+        --evidence "three exports failed at once; see the comment of 2026-11-03"
+
+  1. One dated line goes at the top of the description:
+         Now known (2026-11-30): <what we know now>
+     Everything below it is the description as it was, byte for byte. The write
+     is read back and compared, and the previous title and description are
+     saved to a file first.
+  2. The title changes when --title is given. Give it whenever the title
+     states the claim that turned out wrong: the title is all a search shows.
+  3. A comment records the correction, the old title and the evidence.
+
+When you read the correction-like comments and the top is still right, say so,
+and the bead stops being flagged:
+
+    bd-correct acme-4f2k --holds "the 11-03 comment corrects an earlier comment, not the title"
+
+Usage:
+  bd-correct <id> "<what we know now>" [--title "<new title>"] [--evidence "<text>"] [--dry-run]
+  bd-correct <id> --holds "<why the top still holds>"
+  bd-correct --queue [--jsonl <path>] [--limit N] [--ids-only]
+
+--queue lists the beads that are not closed and whose log has a correction
+newer than their top, read from the export (default $BEADS_DIR/issues.jsonl),
+P0 first and then the most recently active. It reads the export, so a bead
+corrected since the last sync can still be listed: the write itself always
+reads the live bead.
+
+Exit: 0 done (or nothing to do), 1 bd failed and nothing was changed, 2 usage,
+3 the description read back differently and the original was restored (or could
+not be: the message says which, and names the saved copy), 4 the top was updated
+but the comment could not be written.
+Env: BD_BIN (default bd), BD_CORRECT_BACKUP_DIR (default ~/.claude/logs/bd-correct),
+     BD_CORRECT_MAX_BYTES (default 400000), BD_HEAD_TODAY (pins "today" for the tests).
+"""
+
+import datetime
+import json
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import bd_head as head  # noqa: E402
+
+LINE_MIN, LINE_MAX = 15, 600
+TITLE_MAX = 300
+
+
+def fail(code, message):
+    print(f"bd-correct: {message}", file=sys.stderr)
+    return code
+
+
+def one_line(text):
+    return " ".join((text or "").split())
+
+
+def save_copy(issue):
+    """Write the current title and description to a file before changing them.
+
+    `bd history` keeps every version too, but that needs a working tracker to
+    read. This is the copy that survives whatever went wrong with the write.
+    """
+    directory = os.environ.get("BD_CORRECT_BACKUP_DIR") or os.path.expanduser("~/.claude/logs/bd-correct")
+    os.makedirs(directory, exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = os.path.join(directory, f"{issue['id']}-{stamp}.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"id": issue["id"], "saved_at": stamp, "title": issue.get("title") or "",
+                   "description": issue.get("description") or ""}, handle, ensure_ascii=False, indent=1)
+    return path
+
+
+def write_description(bead_id, description, title=None):
+    arguments = ["update", bead_id, "--body-file", "-"]
+    if title:
+        arguments += ["--title", title]
+    code, out, err = head.run_bd(arguments, stdin=description)
+    return code, (err or out).strip()
+
+
+def same(stored, wanted):
+    # bd may or may not keep a final newline; nothing else is allowed to move.
+    return stored == wanted or stored.rstrip("\n") == wanted.rstrip("\n")
+
+
+def correct(bead_id, line, title, evidence, dry_run):
+    line = one_line(line)
+    if not LINE_MIN <= len(line) <= LINE_MAX:
+        return fail(2, f"the line must be {LINE_MIN} to {LINE_MAX} characters, this one is {len(line)}. "
+                       "Say what is known now in a sentence or two; the detail goes in --evidence.")
+    if head.HEAD_LINE.match(line):
+        return fail(2, 'leave out the "Now known (date):" prefix, it is added for you.')
+    title = one_line(title) if title is not None else None
+    if title is not None and not 8 <= len(title) <= TITLE_MAX:
+        return fail(2, f"--title must be 8 to {TITLE_MAX} characters, this one is {len(title)}.")
+
+    try:
+        issue = head.load_issue(bead_id)
+    except head.BdError as error:
+        return fail(1, f"{bead_id}: {error}")
+    old_description = issue.get("description") or ""
+    old_title = issue.get("title") or ""
+    if title == old_title:
+        title = None
+
+    existing, _ = head.split_head(old_description)
+    if existing and existing[0][1] == line and title is None:
+        print(f"{bead_id}: the top already says this (Now known {existing[0][0]}). Nothing to do.")
+        return 0
+
+    today = head.today()
+    new_line = f"Now known ({today}): {line}"
+    if existing:
+        new_description = new_line + "\n" + old_description
+    elif old_description.strip():
+        new_description = new_line + "\n\n" + old_description
+    else:
+        new_description = new_line + "\n"
+    limit = int(os.environ.get("BD_CORRECT_MAX_BYTES") or 400000)
+    if len(new_description.encode("utf-8")) > limit:
+        return fail(2, f"the description would be {len(new_description.encode('utf-8'))} bytes, over the "
+                       f"{limit} byte guard. Nothing was changed.")
+
+    record = [f"CORRECTION {today}: {line}",
+              "bd-correct: this line is now at the top of the description."
+              + (f' Title was: "{old_title}"' if title else "")]
+    if evidence and evidence.strip():
+        record.append(f"Evidence: {evidence.strip()}")
+
+    if dry_run:
+        print(f"{bead_id}: dry run, nothing written.")
+        if title:
+            print(f"  title was:  {old_title}\n  title now:  {title}")
+        print(f"  top line:   {new_line}")
+        print(f"  below it:   the {len(old_description.encode('utf-8'))} bytes that are there now, unchanged")
+        print("  comment:    " + "\n              ".join(record))
+        return 0
+
+    try:
+        copy = save_copy(issue)
+    except OSError as error:
+        return fail(1, f"could not save a copy of the current text first ({error}). Nothing was changed.")
+
+    code, detail = write_description(bead_id, new_description, title)
+    if code != 0:
+        return fail(1, f"{bead_id}: bd update failed and nothing was changed: {detail}")
+
+    try:
+        stored = head.load_issue(bead_id)
+    except head.BdError as error:
+        return fail(3, f"{bead_id}: the update was sent but the bead could not be read back ({error}). "
+                       f"Check it with bd show; the previous text is in {copy}")
+    if not same(stored.get("description") or "", new_description):
+        # Put back exactly what was there. A wrong claim at the top of a bead is
+        # the problem this tool exists for; half a description is a worse one.
+        code, detail = write_description(bead_id, old_description, old_title if title else None)
+        restored = False
+        if code == 0:
+            try:
+                restored = same(head.load_issue(bead_id).get("description") or "", old_description)
+            except head.BdError:
+                restored = False
+        if restored:
+            return fail(3, f"{bead_id}: bd stored a different description than the one sent, so the original "
+                           f"was put back and nothing changed. The previous text is also in {copy}")
+        return fail(3, f"{bead_id}: bd stored a different description than the one sent AND the original could "
+                       f"not be put back ({detail}). Restore it by hand from {copy}")
+
+    code, out, err = head.run_bd(["comment", bead_id, "--stdin"], stdin="\n".join(record) + "\n")
+    if code != 0:
+        return fail(4, f"{bead_id}: the top was updated, but the comment recording it failed: "
+                       f"{(err or out).strip()}. Add it by hand:\n" + "\n".join(record))
+
+    print(f"{bead_id}: top updated." + (f' Title is now: "{title}"' if title else " Title unchanged."))
+    print(f"  {new_line}")
+    if not title:
+        print("  If the title still states the old claim, run it again with --title: a search shows only titles.")
+    # The fixes that took their cause from this bead. The
+    # correction is written whether or not this can be read.
+    try:
+        built = head.relied_on_by(bead_id)
+    except head.BdError as error:
+        print(f"  Could not read which fixes relied on this bead ({error}).")
+        built = []
+    if built:
+        print(f"  {len(built)} bead{'s' if len(built) != 1 else ''} took a cause from this one: {', '.join(built)}. "
+              "Check whether each fix still holds.")
+    return 0
+
+
+def holds(bead_id, why):
+    why = one_line(why)
+    if len(why) < 10:
+        return fail(2, "--holds needs a reason: which comment you read and why the top still stands.")
+    try:
+        head.load_issue(bead_id)
+    except head.BdError as error:
+        return fail(1, f"{bead_id}: {error}")
+    text = f"head-check {head.today()}: the title and description still hold. {why}\n"
+    code, out, err = head.run_bd(["comment", bead_id, "--stdin"], stdin=text)
+    if code != 0:
+        return fail(1, f"{bead_id}: the comment failed: {(err or out).strip()}")
+    print(f"{bead_id}: recorded that the top still holds.")
+    return 0
+
+
+def queue(jsonl, limit, ids_only):
+    if not jsonl:
+        beads_dir = os.environ.get("BEADS_DIR")
+        if not beads_dir:
+            return fail(2, "--queue needs --jsonl <path> or BEADS_DIR.")
+        jsonl = os.path.join(beads_dir, "issues.jsonl")
+    rows = []
+    try:
+        with open(jsonl, encoding="utf-8") as handle:
+            for raw in handle:
+                if not raw.strip():
+                    continue
+                try:
+                    issue = json.loads(raw)
+                except ValueError:
+                    return fail(1, f"{jsonl} has a line that is not JSON. Nothing listed.")
+                if issue.get("_type") not in (None, "issue") or issue.get("status") == "closed":
+                    continue
+                comments = sorted(issue.get("comments") or [], key=lambda c: c.get("created_at") or "")
+                pending = head.unanswered(issue.get("description") or "", comments)
+                if not pending:
+                    continue
+                activity = max([issue.get("updated_at") or ""] + [c.get("created_at") or "" for c in comments])
+                priority = issue.get("priority")
+                rows.append((0 if priority == 0 else 1, activity, issue, pending))
+    except OSError as error:
+        return fail(1, f"cannot read {jsonl}: {error}")
+    # P0 first: a wrong claim on a P0 is read today. After that, the beads that
+    # moved most recently, because those are the ones agents are reading.
+    rows.sort(key=lambda row: row[1], reverse=True)
+    rows.sort(key=lambda row: row[0])
+    for _, _, issue, pending in rows[:limit] if limit else rows:
+        if ids_only:
+            print(issue["id"])
+        else:
+            newest = max((c.get("created_at") or "")[:10] for c in pending)
+            print("\t".join([issue["id"], f"P{issue.get('priority', '?')}", issue.get("status", "?"),
+                             str(len(pending)), newest, (issue.get("title") or "")[:110]]))
+    if not ids_only:
+        print(f"{len(rows)} bead(s) with a correction in the log that is newer than the top.", file=sys.stderr)
+    return 0
+
+
+def main(argv):
+    arguments = list(argv)
+    options = {"title": None, "evidence": None, "holds": None, "jsonl": None, "limit": "0"}
+    flags = set()
+    positional = []
+    while arguments:
+        argument = arguments.pop(0)
+        if argument in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if argument in ("--dry-run", "--queue", "--ids-only"):
+            flags.add(argument)
+        elif argument.startswith("--") and argument[2:] in options:
+            if not arguments:
+                return fail(2, f"{argument} needs a value.")
+            options[argument[2:]] = arguments.pop(0)
+        elif argument.startswith("-"):
+            return fail(2, f"unknown option {argument}.")
+        else:
+            positional.append(argument)
+
+    if "--queue" in flags:
+        if positional or not options["limit"].isdigit():
+            return fail(2, "usage: bd-correct --queue [--jsonl <path>] [--limit N] [--ids-only]")
+        return queue(options["jsonl"], int(options["limit"]), "--ids-only" in flags)
+    if options["holds"] is not None:
+        if len(positional) != 1:
+            return fail(2, 'usage: bd-correct <id> --holds "<why the top still holds>"')
+        return holds(positional[0], options["holds"])
+    if len(positional) != 2:
+        return fail(2, 'usage: bd-correct <id> "<what we know now>" [--title "<new title>"] '
+                       '[--evidence "<text>"] [--dry-run]   (bd-correct --help for the rest)')
+    return correct(positional[0], positional[1], options["title"], options["evidence"], "--dry-run" in flags)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

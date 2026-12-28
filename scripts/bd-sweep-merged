@@ -127,6 +127,8 @@
 # that is blocked by an open dependency: bd answered, the state is known, so
 # it is reported like "children still open" and does not degrade the run.
 # Only a call that could not be answered at all is DEGRADED.
+# bd refusing to close an EPIC that still has open children is the same kind of
+# answer.
 #
 # Usage: bd-sweep-merged [--apply] [--quiet] [--search-citing]
 #   default          dry run: print what would happen
@@ -198,6 +200,10 @@ def delivered_ids($p):
       else (.headRefName // "") | ascii_downcase
           | [ capture("^(?:[^/]*/)*?(?<id>" + $p + "-[a-z0-9]+(\\.[0-9]+)*)") | .id ]
       end;
+def relied_ids($p):
+    ((.body // "") | split("\n")
+        | map(select(test("^[\\s*_>#-]*relied[- ]on\\s*[:=*_]"; "i")))
+        | join(" ") | ascii_downcase | bead_ids($p));
 '
 
 # Does the PR JSON on stdin DELIVERY-CITE bead $1? True when $1 is one of the
@@ -232,15 +238,65 @@ cites_bead() {
 #
 # Returns non-zero when bd could not be read at all, so the caller can hold
 # the bead on an unknown answer instead of closing on a guessed one.
+#
+# The read is scoped to the parent. It used to be the whole
+# open tracker, `bd list --limit 0 --json` (15 MB on 2026-11-30), once for
+# every closable bead, and on a busy machine that read failed often enough to
+# hold delivered beads in review: 1,020 "children could not be listed" lines
+# in the hooks' sweep log on 2026-11-30, naming 306 beads, 146 of them still
+# in_review. `bd list --parent` selects on the parent-child edge, and it
+# returned the same children as the full listing for 40 of 40 parents sampled
+# that day. A bead that holds two such edges is returned under both parents
+# while its `parent` field names one (acme-i3hx8 again), so the `.parent`
+# filter stays: the answer is still the parent-side view described above.
+#
+# Still live and still fail-closed. A read that fails is asked once more
+# after BD_SWEEP_BD_RETRY_WAIT seconds (default 2). When that fails too, the
+# beads after it in the same run are asked once and without the wait, until
+# one answers: a tracker that is not answering must not add two seconds per
+# closable bead to a hook that has 90 seconds in all. That state is a file in
+# the run's scratch directory, because this runs inside $(...).
+#
+# With a second argument, the time the bead's last delivering PR merged (a UTC
+# time as GitHub writes it, 2026-11-20T09:00:00Z), the open children are split
+# in two, printed as two lines: first those that HOLD the parent, then the
+# follow-ups that do not. A child filed before that merge was part of what the
+# parent set out to do, so its being open means the parent's scope has not
+# shipped (one epic was closed with eight planned children still open).
+# A child filed at or after it is work found later, and the parent's own scope
+# shipped without it: the workspace rule "a parent closes when its own scope
+# ships; the open children carry the rest". On 2026-11-30 the
+# sweep held 168 parents; 22 of them only by such follow-ups. A child whose
+# creation time is missing or not in that form holds, as does every child when
+# the merge time is unknown: the uncertain answer is the one that cannot close
+# unfinished work. An epic is the exception: bd itself refuses to close one over
+# any open child, and the sweep leaves it to its owner.
 children_still_open() {
-    listing=$(bd list --limit 0 --json 2>/dev/null) || return 1
-    [ -n "$listing" ] || return 1
-    printf '%s' "$listing" | jq -r --arg parent "$1" '
-        [ .[]
-          | select((.parent // "") == $parent)
-          | select((.status // "") != "closed")
-          | " \(.id)(\(.status))" ]
-        | join("")' 2>/dev/null || return 1
+    local listing out try tries=2 mark=""
+    [ -n "${run_dir:-}" ] && mark="$run_dir/children-listing-failed"
+    [ -n "$mark" ] && [ -e "$mark" ] && tries=1
+    for try in 1 2; do
+        if listing=$(bd list --parent "$1" --limit 0 --json 2>/dev/null) && [ -n "$listing" ] &&
+           out=$(printf '%s' "$listing" | jq -r --arg parent "$1" --arg cut "${2:-}" '
+                def utc: type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$");
+                [ .[]
+                  | select((.parent // "") == $parent)
+                  | select((.status // "") != "closed")
+                  | { entry: " \(.id)(\(.status))",
+                      later: (($cut | utc) and (.created_at | utc) and (.created_at >= $cut)) } ]
+                | if $cut == "" then (map(.entry) | join(""))
+                  else (map(select(.later | not) | .entry) | join("")),
+                       (map(select(.later) | .entry) | join(""))
+                  end' 2>/dev/null); then
+            [ -n "$mark" ] && rm -f "$mark"
+            printf '%s\n' "$out"
+            return 0
+        fi
+        [ "$try" -lt "$tries" ] || break
+        sleep "${BD_SWEEP_BD_RETRY_WAIT:-2}"
+    done
+    [ -n "$mark" ] && : > "$mark"
+    return 1
 }
 
 # Every child of bead $1, one id per line, regardless of status — the set a
@@ -331,6 +387,49 @@ filter_citing_prs() {
 delivery_cited_ids() {
     jq -r --arg prefix "${1:-}" "$CITATION_JQ"'
         delivered_ids($prefix | ascii_downcase | gsub("[^a-z0-9-]"; "")) | .[]' 2>/dev/null
+}
+
+# The beads a PR says its session took a cause from: the ids on the
+# `Relied-on:` line(s) of the PR JSON on stdin, one per line.
+# The line is a record, never a delivery citation: delivered_ids reads only
+# `Bead:`/`Beads:` lines, the title and the branch, and scripts/test-bd-sweep-merged
+# pins that an id named here alone closes nothing.
+relied_on_ids() {
+    jq -r --arg prefix "${1:-}" "$CITATION_JQ"'
+        relied_ids($prefix | ascii_downcase | gsub("[^a-z0-9-]"; "")) | .[]' 2>/dev/null
+}
+
+# The per-run PR cache: one file per PR in gh-pr-view shape
+# ({state,title,body,headRefName,mergedAt}), or a .missing marker for a
+# definitive 404. A PR is looked up at most once per run however many beads
+# name it, and evaluate_refs' second pass over a bead costs nothing.
+pr_cache_file() { printf '%s/pr,%s,%s' "$run_dir" "${1//\//,}" "$2"; }
+
+# The comment that records on bead $1 what the merged PRs in $2 (the
+# " owner/repo#n" entries evaluate_refs puts in merged_list) relied on, read
+# from the run's PR cache. Prints nothing when none of them names another bead.
+# The bead's own id is left out: the PR delivers it, which says more than
+# relying on it. The first line is the record bd-correct reads back, so its
+# shape is fixed: "Relied-on: <id>, <id>".
+relied_on_note() {
+    local id=$1 base prefix ref or num f ids all="" sources=""
+    base=${id%%.*}
+    prefix=${base%-*}
+    for ref in $2; do
+        or=${ref%%#*}
+        num=${ref##*#}
+        f=$(pr_cache_file "$or" "$num")
+        [ -e "$f" ] || continue
+        ids=$(relied_on_ids "$prefix" <"$f" | grep -vxF "$id" | tr '\n' ' ')
+        [ -n "${ids// /}" ] || continue
+        all="$all $ids"
+        sources="$sources https://github.com/$or/pull/$num"
+    done
+    # shellcheck disable=SC2086
+    all=$(printf '%s\n' $all | sort -u | tr '\n' ' ' | sed 's/^ *//; s/ *$//; s/  */, /g')
+    [ -n "$all" ] || return 0
+    printf 'Relied-on: %s\n' "$all"
+    printf 'Recorded by bd-sweep-merged from%s: the beads this work took a cause from, as its pull request names them. When one of them is corrected, check whether this fix still holds.\n' "$sources"
 }
 
 # The tracker's id prefix, from the ids bd actually carries: the text before
@@ -693,11 +792,8 @@ open_pr_index() {
     open_pr_index_state=ok
 }
 
-# The per-run PR cache: one file per PR in gh-pr-view shape
-# ({state,title,body,headRefName,mergedAt}), or a .missing marker for a
-# definitive 404. A PR is looked up at most once per run however many beads
-# name it, and evaluate_refs' second pass over a bead costs nothing.
-pr_cache_file() { printf '%s/pr,%s,%s' "$run_dir" "${1//\//,}" "$2"; }
+# The per-run PR cache is pr_cache_file, defined with the library functions
+# above so the offline tests can fill one.
 
 # Look up every "owner/repo<TAB>number" ref on stdin that the cache does not
 # hold yet, in batched GraphQL queries: one request, and one point of the
@@ -793,6 +889,8 @@ pr_lookup() {
 # so neither a delivery nor something still to merge (see the header).
 evaluate_refs() {
     merged_list=""
+    merged_last=""
+    merged_time_missing=0
     unmerged_list=""
     abandoned_list=""
     predates_list=""
@@ -841,6 +939,15 @@ evaluate_refs() {
                 predates_list="$predates_list $or#$num(merged ${merged_at%%T*})"
             else
                 merged_list="$merged_list $or#$num"
+                # The latest merge among the PRs that deliver it: children
+                # filed after it are follow-ups (children_still_open).
+                # One without a time makes the last merge unknown, and then
+                # every child holds.
+                if [ -z "$merged_at" ]; then
+                    merged_time_missing=1
+                elif [ "$merged_at" \> "$merged_last" ]; then
+                    merged_last=$merged_at
+                fi
             fi
         elif [ "$state" = "CLOSED" ]; then
             # Closed without merging: superseded, delivered nothing, blocks
@@ -1033,12 +1140,18 @@ for id in $ids; do
     # last every sweep re-ran the search, its sleep and the open-PR listing for
     # each one — 24 of the 40 pre-close searches in one live dry run on
     # 2026-09-29, repeated at every session start and end.
-    open_children=$(children_still_open "$id") || {
+    merge_line=$merged_last
+    [ "$merged_time_missing" = 1 ] && merge_line=""
+    open_children=$(children_still_open "$id" "$merge_line") || {
         degrade "$id: DEGRADED — would close, but its children could not be listed — leaving open"
         continue
     }
-    if [ -n "$open_children" ]; then
-        say "$id: PRs merged ($merged_list) but children still open —$open_children — a closed parent reads as a shipped initiative; close or reparent them first"
+    held_children=$(printf '%s\n' "$open_children" | sed -n 1p)
+    followup_children=$(printf '%s\n' "$open_children" | sed -n 2p)
+    if [ -n "$held_children" ]; then
+        held_note=""
+        [ -n "$followup_children" ] && held_note=" (filed after it merged, so not holding it:$followup_children)"
+        say "$id: PRs merged ($merged_list) but children still open —$held_children — a closed parent reads as a shipped initiative; close or reparent them first$held_note"
         continue
     fi
 
@@ -1111,6 +1224,7 @@ EOF
     [ -n "$abandoned_list" ] && close_notes=" (superseded, closed unmerged:$abandoned_list)"
     [ -n "$predates_list" ] && close_notes="$close_notes (discounted, merged before this bead started:$predates_list)"
     [ -n "$missing_list" ] && close_notes="$close_notes (ignored, not a PR in the repo it was attributed to:$missing_list)"
+    [ -n "$followup_children" ] && close_notes="$close_notes (follow-ups filed after it merged stay open:$followup_children)"
     if [ "$APPLY" = 1 ]; then
         close_out=$(bd close "$id" --reason="all referenced PRs merged:$merged_list$close_notes (bd-sweep-merged)" 2>&1)
         close_rc=$?
@@ -1118,6 +1232,19 @@ EOF
             [ -n "$close_out" ] && say "$close_out"
             echo "$id: CLOSED —$merged_list$close_notes"
             closed_any=1
+            # What the delivering PR says it relied on, kept on the bead so
+            # bd-correct can list the fixes built on a lead that turns out
+            # wrong. A record that fails to write does not undo the close and
+            # does not degrade the run, but it is said out loud: nothing reads
+            # this PR again once its bead is closed.
+            relied_note=$(relied_on_note "$id" "$merged_list")
+            if [ -n "$relied_note" ]; then
+                if printf '%s\n' "$relied_note" | bd comment "$id" --stdin >/dev/null 2>&1; then
+                    say "$id: recorded ${relied_note%%$'\n'*}"
+                else
+                    echo "$id: closed, but its record could not be written: ${relied_note%%$'\n'*}"
+                fi
+            fi
         elif printf '%s' "$close_out" | grep -q 'blocked by open issues'; then
             # bd ANSWERED. A dependency block is a known state, not an unknown
             # one, so it must not degrade the run: the beads' PRs are all
@@ -1133,6 +1260,17 @@ EOF
             # --search-citing, the only direction-1 rescue lane, stayed dark.
             blockers=$(printf '%s' "$close_out" | sed -n 's/.*blocked by open issues \[\([^]]*\)\].*/\1/p' | head -1)
             say "$id: PRs merged ($merged_list) but blocked by open dependencies — ${blockers:-see bd} — close or drop the dependency first"
+        elif printf '%s' "$close_out" | grep -q '^cannot close epic .* open child issue'; then
+            # Also an answer. The parent rule above found no child that holds
+            # the bead, but bd refuses to close an epic over any open child.
+            # The sweep does not pass --force: the first two epics it met
+            # were still being worked through their children, so whether an
+            # epic is finished is its owner's call. Reported as DEGRADED it
+            # failed the nightly on a state no re-run could clear. The count
+            # is bd's own, because
+            # followup_children leaves out parked children (`bd list` does).
+            epic_open=$(printf '%s' "$close_out" | sed -n 's/^cannot close epic [^:]*: \([0-9][0-9]*\) open child issue.*/\1/p' | head -1)
+            say "$id: PRs merged ($merged_list) but it is an epic with ${epic_open:-some} open child issue(s) —${followup_children:- see bd} — close it by hand with --force if its own scope is done"
         else
             # A close that did not land is not a close. On 2026-08-30 `bd close`
             # calls sat behind a wedged pull for over an hour and failed; the old
@@ -1145,6 +1283,8 @@ EOF
     else
         echo "$id: would close —$merged_list$close_notes (dry run; pass --apply)"
         closed_any=1
+        relied_note=$(relied_on_note "$id" "$merged_list")
+        [ -n "$relied_note" ] && echo "$id: would record ${relied_note%%$'\n'*}"
     fi
 done
 
@@ -1261,7 +1401,7 @@ if [ -s "$run_dir/calls" ]; then
 fi
 
 if [ "$degraded" = 1 ]; then
-    echo "Sweep DEGRADED — some GitHub lookups did not resolve; the beads above were left open on an unknown state, not on a known one. Re-run when GitHub is healthy."
+    echo "Sweep DEGRADED — some lookups did not resolve (GitHub, or bd for a bead's children); the beads above were left open on an unknown state, not on a known one. Re-run when they answer."
     exit 3
 fi
 

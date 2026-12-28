@@ -32,7 +32,7 @@
 #                         two lineages (2026-08-17) — reported
 #                         as work only when the sync hook is not already
 #                         healing it (2026-08-20)
-#   7. review backlog   — in_review beads older than the staleness window
+#   7. review backlog   — a TARGET since 2026-12-01, not a fault (below)
 #   8. workspace wiring — BEADS_DIR resolves to a real database
 #   9. setup drift      — the OTHER files this repo copies out (the workspace
 #                         CLAUDE.md every agent reads, .claude/settings.json)
@@ -47,21 +47,39 @@
 #                         regardless, so this is the check that notices a
 #                         machine running month-old tracker scripts
 #                         (one sat 25 days and 429 commits behind, all green)
-#  11. open backlog     — the open pile grows faster than it drains, or too
-#                         much of it has gone untouched. Beads that ever get
-#                         done are done within about a week, so an old untouched bead is either
-#                         debt nobody picks up or dead weight, and nothing
-#                         else tells the two apart. Reading the oldest ones
-#                         against origin/main and closing, deferring or
-#                         stamping them is the drain for this.
+#  11. open backlog     — a TARGET since 2026-12-01, not a fault (below)
+#
+# Faults and targets. Every check above except 7 and 11 is a FAULT: something
+# stopped working, and the session that reads it can act on it. The review and
+# open backlogs are not: they are sizes, true every day, that no session can
+# fix, and printed at every session start they taught agents to scroll past the
+# findings that do need someone. So they are TARGETS, each a
+# number with a limit and the value a week ago:
+#
+#   in-review         in_review beads (the nightly sweep drains them)
+#   in-review-idle    in_review beads untouched for BD_HEALTH_REVIEW_DAYS
+#   in-progress-idle  in_progress beads untouched for BD_HEALTH_PROGRESS_IDLE_DAYS
+#                     (bd-hygiene reported the oldest one hourly until then)
+#   open-growth       open beads added in a week, net
+#   open-idle-share   the share of open beads untouched for 30 days. Beads
+#                     that ever get done are done within about a week, so an
+#                     old untouched bead is debt nobody picks up or dead
+#                     weight; reading the oldest against origin/main (close,
+#                     defer or stamp them) is the drain.
+#
+# The limits are the thresholds these checks always had. --targets measures
+# them, and bd-hygiene runs it once a day on its host and logs every value.
+# History: one line per target per day in BD_HEALTH_TARGETS_HISTORY.
 #
 # Report-only. Never closes, never mutates, always exits 0 — like
 # bd-dup-check, this runs from SessionStart and must never block a session.
 #
-# Usage: bd-health [--quiet] [--json]
-#   default  print the full report
-#   --quiet  print only when something is wrong (for session hooks)
-#   --json   machine-readable findings
+# Usage: bd-health [--quiet] [--json] [--targets]
+#   default    the faults, then the targets
+#   --quiet    the faults only, printed only when one is found (SessionStart)
+#   --json     the faults as JSON
+#   --targets  the targets only (bd-hygiene, daily); with --json as JSON, with
+#              --quiet printed only when one is missed
 #
 # Checks needing network (`gh`) degrade to a skip, never to a failure:
 # being offline is not a tracker problem.
@@ -70,13 +88,20 @@ set -uo pipefail
 
 QUIET=0
 JSON=0
+TARGETS=0
 for arg in "$@"; do
     case "$arg" in
-        --quiet) QUIET=1 ;;
-        --json)  JSON=1 ;;
-        *) echo "usage: bd-health [--quiet] [--json]" >&2; exit 0 ;;
+        --quiet)   QUIET=1 ;;
+        --json)    JSON=1 ;;
+        --targets) TARGETS=1 ;;
+        *) echo "usage: bd-health [--quiet] [--json] [--targets]" >&2; exit 0 ;;
     esac
 done
+# all: faults then targets (a person at a terminal); faults: the session hook
+# and --json; targets: bd-hygiene's daily measurement.
+MODE=all
+{ [ "$QUIET" = 1 ] || [ "$JSON" = 1 ]; } && MODE=faults
+[ "$TARGETS" = 1 ] && MODE=targets
 
 # Hours before a missing nightly sweep counts as broken. The sweep runs
 # daily, so 48h means one full miss plus slack for a late scheduler.
@@ -91,8 +116,8 @@ STALE_SYNC_DAYS=${BD_HEALTH_SYNC_DAYS:-7}
 FORK_SAMPLES=${BD_HEALTH_FORK_SAMPLES:-4}
 # How long a Dolt-only fork may be the export simply lagging the newest write.
 # The sync hook rewrites the file once per full sync, which is once per session
-# start, and writes between two of those are normal: a session can run for hours
-#. So only a jsonl untouched for a day while the database has ids
+# start, and writes between two of those are normal: a session can run for
+# hours. So only a jsonl untouched for a day while the database has ids
 # it lacks is a frozen export. A failed export says so sooner, in the sync log and
 # on the session's stdout.
 FORK_EXPORT_GRACE=${BD_HEALTH_FORK_GRACE:-86400}
@@ -105,6 +130,11 @@ CHECKOUT_BEHIND_MAX=${BD_HEALTH_CHECKOUT_BEHIND:-100}
 # before it is reported. A day covers a PR that lands the change the same day.
 CHECKOUT_BLOCK_HOURS=${BD_HEALTH_CHECKOUT_BLOCK_HOURS:-24}
 
+# Hours the sync hook's `git push` of the shared checkout may keep failing
+# before it is reported. Losing a publish race twice, or an hour offline, clears
+# by itself; a refusal still standing after a day will not.
+GIT_PUSH_FAIL_HOURS=${BD_HEALTH_GIT_PUSH_HOURS:-24}
+
 # Open-backlog growth over 7 days that means filing outruns the drain, and the
 # share of open beads untouched for OPEN_STALE_DAYS that means the pile has
 # stopped being a work queue. History is one line per day in OPEN_HISTORY.
@@ -112,6 +142,13 @@ OPEN_GROWTH_MAX=${BD_HEALTH_OPEN_GROWTH_MAX:-150}
 OPEN_STALE_DAYS=${BD_HEALTH_OPEN_STALE_DAYS:-30}
 OPEN_STALE_SHARE_MAX=${BD_HEALTH_OPEN_STALE_SHARE_MAX:-25}
 OPEN_HISTORY=${BD_HEALTH_OPEN_HISTORY:-$HOME/.claude/logs/beads-open-history.tsv}
+# The other targets. Idle in_review and idle in_progress beads had no allowance:
+# check 7 reported any in_review bead past STALE_REVIEW_DAYS, and bd-hygiene the
+# oldest in_progress bead past 30 days.
+REVIEW_IDLE_MAX=${BD_HEALTH_REVIEW_IDLE_MAX:-0}
+PROGRESS_IDLE_DAYS=${BD_HEALTH_PROGRESS_IDLE_DAYS:-30}
+PROGRESS_IDLE_MAX=${BD_HEALTH_PROGRESS_IDLE_MAX:-0}
+TARGETS_HISTORY=${BD_HEALTH_TARGETS_HISTORY:-$HOME/.claude/logs/beads-targets-history.tsv}
 
 findings=()   # human lines
 jfind=()      # json objects
@@ -140,7 +177,7 @@ mtime_epoch() {
 # runs interleave in the same file, and the newest reconcile line can belong
 # to the other tracker). Empty or absent means unscoped.
 #
-# A fork is no longer automatically a task for a human. Since #9 the sync hook
+# A fork is no longer automatically a task for a human. Since 2026-08-19 the sync hook
 # runs scripts/bd-reconcile-fork after every `bd dolt pull`, so the ordinary
 # fork — another machine's export arriving through git convergence — is healed
 # by the session's own sync a moment after this check runs at SessionStart.
@@ -373,6 +410,111 @@ history_finding() {
     return 0
 }
 
+# git_push_verdict <marker> <now-epoch> <max-hours>
+# Is the sync hook publishing the shared checkout? The hook leaves <marker>
+# when its `git push` of main fails and removes it at the next success: line 1
+# is the epoch of the first failure in the streak, line 2 the reason git or
+# GitHub gave at the latest one.
+# It exists because that push ran with its output thrown away. From
+# 2026-11-22 GitHub refused every export commit, the issues file having passed
+# its 100 MB limit, and for eight days no interaction record and no export
+# left any machine while every other check here stayed green.
+# Sets GP_VERDICT: ok (no marker), recent (failing, for less than max-hours),
+# failing (reported), unknown (a marker whose first line is not a time, which
+# is a hook that wrote something this script does not understand, and says so
+# rather than reading as healthy). Also GP_HOURS, GP_SINCE and GP_REASON.
+git_push_verdict() {
+    local marker=$1 now=$2 max_hours=$3 first
+    GP_VERDICT=ok GP_HOURS=0 GP_SINCE="" GP_REASON=""
+    [ -e "$marker" ] || return 0
+    first=$(sed -n 1p "$marker" 2>/dev/null)
+    GP_REASON=$(sed -n 2p "$marker" 2>/dev/null)
+    case "$first" in
+        ''|*[!0-9]*) GP_VERDICT=unknown; return 0 ;;
+    esac
+    GP_HOURS=$(( (now - first) / 3600 ))
+    [ "$GP_HOURS" -ge 0 ] || GP_HOURS=0
+    GP_SINCE=$(date -r "$first" '+%Y-%m-%d %H:%M' 2>/dev/null ||
+               date -d "@$first" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "")
+    if [ "$GP_HOURS" -ge "$max_hours" ]; then GP_VERDICT=failing; else GP_VERDICT=recent; fi
+}
+
+# The UTC date of an epoch, BSD date first. Nothing when neither date answers.
+utc_day() {
+    date -u -r "$1" +%Y-%m-%d 2>/dev/null || date -u -d "@$1" +%Y-%m-%d 2>/dev/null
+}
+
+# target_record <file> <day> <name> <value>: one line per target per day. The
+# first measurement of a day stands, as in the open history, so a second run
+# on the same day cannot move the week-ago value it will be compared with.
+target_record() {
+    local f=$1 day=$2 name=$3 value=$4
+    case "$value" in ''|-|*[!0-9-]*) return 0 ;; esac
+    [ -n "$day" ] || return 0
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    if [ -f "$f" ] && awk -F'\t' -v d="$day" -v n="$name" \
+        '$1 == d && $2 == n { found = 1 } END { exit !found }' "$f"; then
+        return 0
+    fi
+    printf '%s\t%s\t%s\n' "$day" "$name" "$value" >>"$f" 2>/dev/null || true
+}
+
+# target_week_ago <file> <name> <now-epoch>: the newest value of that target 7 to
+# 14 days back, or nothing. The same window as open_backlog_baseline, for the
+# same reasons: no comparison on a fresh machine, none with a month-old value.
+target_week_ago() {
+    local f=$1 name=$2 at=$3 hi lo
+    [ -f "$f" ] || return 0
+    hi=$(utc_day $(( at - 7 * 86400 ))) || return 0
+    lo=$(utc_day $(( at - 14 * 86400 ))) || return 0
+    awk -F'\t' -v n="$name" -v hi="$hi" -v lo="$lo" \
+        '$2 == n && $1 <= hi && $1 >= lo && $3 ~ /^-?[0-9]+$/ { if ($1 > d) { d = $1; v = $3 } }
+         END { if (d != "") print v }' "$f"
+}
+
+# target <name> <value> <max> <label> <why> [unit]: one target's verdict, into
+# tlines (text) and tjson (JSON). Met means value <= max. The week-ago value is
+# read before today's is recorded. Uses TARGETS_HISTORY and now. A value that is
+# not a number (a query that failed) records nothing and says nothing.
+tlines=()
+tjson=()
+tmissed=0
+target() {
+    local name=$1 value=$2 max=$3 label=$4 why=$5 unit=${6:-} ago met=true mark=met msg
+    case "$value" in ''|-|*[!0-9-]*) return 0 ;; esac
+    ago=$(target_week_ago "$TARGETS_HISTORY" "$name" "$now")
+    target_record "$TARGETS_HISTORY" "$(utc_day "$now")" "$name" "$value"
+    if [ "$value" -gt "$max" ]; then
+        met=false mark=MISSED
+        tmissed=$((tmissed + 1))
+    fi
+    msg="$label: $value$unit, target at most $max$unit"
+    [ -n "$ago" ] && msg="$msg, a week ago $ago$unit"
+    msg="$msg. $why"
+    tlines+=("[$mark] $msg")
+    tjson+=("{\"name\":\"$name\",\"value\":$value,\"max\":$max,\"week_ago\":${ago:-null},\"met\":$met,\"message\":$(printf '%s' "$msg" | jq -Rs .)}")
+}
+
+# print_targets: the targets, as text or JSON. With --quiet, nothing unless
+# one is missed.
+print_targets() {
+    local line
+    if [ "$JSON" = 1 ]; then
+        printf '{"date":"%s","count":%d,"missed":%d,"targets":[%s]}\n' \
+            "$(utc_day "$now")" "${#tjson[@]}" "$tmissed" "$(IFS=,; echo "${tjson[*]:-}")"
+        return 0
+    fi
+    if [ "${#tlines[@]}" -eq 0 ]; then
+        [ "$QUIET" = 1 ] || echo "bd-health targets: nothing measured (no tracker database, or its queries failed)."
+        return 0
+    fi
+    [ "$QUIET" = 1 ] && [ "$tmissed" -eq 0 ] && return 0
+    echo "bd-health targets: $tmissed of ${#tlines[@]} missed. These are backlog sizes, not faults: bd-hygiene measures them once a day and logs them."
+    for line in "${tlines[@]}"; do
+        echo "  - $line"
+    done
+}
+
 # Sourced with BD_HEALTH_LIB=1, the script stops here: the helpers above are
 # defined and nothing below runs, so scripts/test-bd-health can pin the fork
 # verdict offline without touching bd, gh or the live tracker.
@@ -382,6 +524,55 @@ fi
 
 now=$(date +%s)
 
+# The targets (header): three count queries, then one target() per measure.
+measure_targets() {
+    local counts review review_idle progress_idle open_n open_idle oldest_r oldest_p
+    local today base base_d base_n share
+    counts=$(bd sql --json "select coalesce(sum(status='in_review'), 0) review, coalesce(sum(status='in_review' and updated_at < now() - interval $STALE_REVIEW_DAYS day), 0) review_idle, coalesce(sum(status='in_progress' and updated_at < now() - interval $PROGRESS_IDLE_DAYS day), 0) progress_idle, coalesce(sum(status='open'), 0) open_n, coalesce(sum(status='open' and updated_at < now() - interval $OPEN_STALE_DAYS day), 0) open_idle from issues" 2>/dev/null || true)
+    review=$(printf '%s' "$counts" | jq -r '.[0].review // empty' 2>/dev/null || true)
+    review_idle=$(printf '%s' "$counts" | jq -r '.[0].review_idle // empty' 2>/dev/null || true)
+    progress_idle=$(printf '%s' "$counts" | jq -r '.[0].progress_idle // empty' 2>/dev/null || true)
+    open_n=$(printf '%s' "$counts" | jq -r '.[0].open_n // empty' 2>/dev/null || true)
+    open_idle=$(printf '%s' "$counts" | jq -r '.[0].open_idle // empty' 2>/dev/null || true)
+    oldest_r=$(bd sql --json "select id, timestampdiff(day, updated_at, now()) d from issues where status='in_review' order by updated_at limit 1" 2>/dev/null \
+        | jq -r '.[0] // empty | "Oldest: \(.id), \(.d) days."' 2>/dev/null || true)
+    oldest_p=$(bd sql --json "select id, timestampdiff(day, updated_at, now()) d from issues where status='in_progress' order by updated_at limit 1" 2>/dev/null \
+        | jq -r '.[0] // empty | "Oldest: \(.id), \(.d) days."' 2>/dev/null || true)
+
+    target in-review "$review" "$REVIEW_BACKLOG_MAX" "in_review beads" \
+        "in_review means a pull request is open; a bead leaves it when a merged pull request delivery-cites it. The nightly sweep with --search-citing is the drain; scripts/bd-sweep-merged --search-citing gives a dry-run report."
+    target in-review-idle "$review_idle" "$REVIEW_IDLE_MAX" "in_review beads untouched for $STALE_REVIEW_DAYS+ days" \
+        "Their pull requests likely merged without delivery-citing the bead, or stalled. $oldest_r"
+    target in-progress-idle "$progress_idle" "$PROGRESS_IDLE_MAX" "in_progress beads untouched for $PROGRESS_IDLE_DAYS+ days" \
+        "in_progress means someone is working on it right now: move each to in_review, open or parked. $oldest_p"
+
+    # Open growth keeps its own history (one count a day), which predates this.
+    case "$open_n" in
+        ''|*[!0-9]*) ;;
+        *)
+            today=$(utc_day "$now")
+            mkdir -p "$(dirname "$OPEN_HISTORY")" 2>/dev/null || true
+            if ! grep -q "^$today	" "$OPEN_HISTORY" 2>/dev/null; then
+                printf '%s\t%s\n' "$today" "$open_n" >> "$OPEN_HISTORY" 2>/dev/null || true
+            fi
+            base=$(open_backlog_baseline "$OPEN_HISTORY" "$now")
+            if [ -n "$base" ]; then
+                base_d=${base%%	*}; base_n=${base##*	}
+                target open-growth $(( open_n - base_n )) "$OPEN_GROWTH_MAX" "open beads added in a week, net" \
+                    "Measured against $base_n open on $base_d. Filing outruns the drain when this is missed."
+            fi
+            ;;
+    esac
+    case "$open_n$open_idle" in
+        ''|*[!0-9]*) ;;
+        *)
+            share=$(( open_n > 0 ? open_idle * 100 / open_n : 0 ))
+            target open-idle-share "$share" "$OPEN_STALE_SHARE_MAX" "open beads untouched for $OPEN_STALE_DAYS+ days" \
+                "$open_idle of $open_n. Debt nobody picks up and dead weight look the same until someone checks: read the oldest against origin/main, then close, defer or stamp them." "%"
+            ;;
+    esac
+}
+
 # --- 1. workspace wiring ---------------------------------------------------
 beads_db=$(bd where 2>/dev/null | head -1 | tr -d '[:space:]')
 if [ -z "$beads_db" ] || [ ! -e "$beads_db" ]; then
@@ -389,6 +580,14 @@ if [ -z "$beads_db" ] || [ ! -e "$beads_db" ]; then
     beads_repo=""
 else
     beads_repo=$(dirname "$beads_db")
+fi
+
+# --targets measures the targets and nothing else: the faults below take most of
+# a minute, and the daily measurement has no use for them.
+if [ "$MODE" = targets ]; then
+    [ -n "$beads_repo" ] && measure_targets
+    print_targets
+    exit 0
 fi
 
 # --- 2. bd version drift ---------------------------------------------------
@@ -470,7 +669,7 @@ fi
 # while the fix you shipped never runs.
 #
 # It is not hypothetical. The automatic fork repair shipped in
-# templates/beads-sync.sh on 2026-08-19 (#9), but this laptop's hook had been
+# templates/beads-sync.sh on 2026-08-19, but this laptop's hook had been
 # installed on 2026-08-17 and was never re-copied, so it never called
 # scripts/bd-reconcile-fork. The tracker re-forked on every sync and was healed
 # by hand three times in three days while nothing could see why: 56
@@ -580,7 +779,7 @@ fi
 # machine's lineage is ahead of ours and bd is refusing to export over it
 # (its per-write "auto-export skipped" warning is the only existing signal,
 # and everyone scrolls past it); Dolt-only ids mean our export is frozen, so
-# the committed jsonl — the GitHub view of issues — is stale. On 2026-08-17
+# the local jsonl, and whatever reads it, is stale. On 2026-08-17
 # both were true for days and nothing here noticed.
 if [ -n "$beads_db" ] && [ -f "$beads_db/issues.jsonl" ] && command -v jq >/dev/null 2>&1; then
     jsonl_ids=$(jq -r 'select(._type == "issue") | .id' "$beads_db/issues.jsonl" 2>/dev/null | sort -u)
@@ -602,27 +801,27 @@ if [ -n "$beads_db" ] && [ -f "$beads_db/issues.jsonl" ] && command -v jq >/dev/
             if [ "${n_dolt:-0}" -gt 0 ]; then
                 s=$(printf '%s\n' "$dolt_only" | head -"$FORK_SAMPLES" | tr '\n' ' ')
                 [ -n "$detail" ] && detail="$detail; "
-                detail="$detail$n_dolt issue(s) only in the Dolt store (e.g. ${s% }) — the export is frozen, so the committed jsonl and the GitHub issue view are stale"
+                detail="$detail$n_dolt issue(s) only in the Dolt store (e.g. ${s% }) — the export is frozen, so the local jsonl and whatever reads it are stale"
             fi
             repair="Run 'bd dolt pull' in $beads_repo, then 'scripts/bd-reconcile-fork --apply'; do not hand-edit the jsonl (SETUP.md, 'Tracker fork')."
             verdict=$(fork_verdict "${n_jsonl:-0}" "${n_dolt:-0}" "$hook_current" "$synclog" "$beads_db/issues.jsonl" "$now" "$beads_repo")
             case "$verdict" in
                 self-healing)
-                    add "Tracker fork, self-healing — no action, and not worth a bead: $detail. The installed sync hook runs scripts/bd-reconcile-fork after every 'bd dolt pull', so this session's own sync merges the two lineages and unblocks the export; a fork lives at most one session (#9). Escalate only if it is still reported after a sync has run (grep reconcile-fork $synclog), or if forks keep arriving at all — that is the cross-machine Dolt lineage cause, which no repair of this fork touches." warn fork
+                    add "Tracker fork, self-healing — no action, and not worth a bead: $detail. The installed sync hook runs scripts/bd-reconcile-fork after every 'bd dolt pull', so this session's own sync merges the two lineages and unblocks the export; a fork lives at most one session. Escalate only if it is still reported after a sync has run (grep reconcile-fork $synclog), or if forks keep arriving at all — that is the cross-machine Dolt lineage cause, which no repair of this fork touches." warn fork
                     ;;
                 failed:*)
                     ts=${verdict#failed:}
-                    add "Tracker fork the sync hook could NOT heal — $detail. scripts/bd-reconcile-fork last ran at $ts and exited nonzero, so the export stays frozen and the GitHub issue view stops tracking reality until someone looks. Read $synclog first: an import that half-finished is the one case where the tracker needs a human before the next sync. $repair" error fork
+                    add "Tracker fork the sync hook could NOT heal — $detail. scripts/bd-reconcile-fork last ran at $ts and exited nonzero, so the export stays frozen until someone looks. Read $synclog first: an import that half-finished is the one case where the tracker needs a human before the next sync. $repair" error fork
                     ;;
                 survived:*)
                     ts=${verdict#survived:}
                     add "Tracker fork that survived a clean reconcile — $detail. scripts/bd-reconcile-fork finished successfully at $ts, after this jsonl was last written, and the two sides still disagree: the union merge is not covering this fork, so it will not heal on the next sync either. Read $synclog. $repair" error fork
                     ;;
                 export-lag)
-                    add "Tracker fork, self-healing — no action, and not worth a bead: $detail. There is no JSONL-only side, so nothing blocks the export; the sync hook rewrites and commits it on the next full sync, at the next session start. Escalate only if it is still reported a day from now, which would mean the export is frozen rather than trailing." warn fork
+                    add "Tracker fork, self-healing — no action, and not worth a bead: $detail. There is no JSONL-only side, so nothing blocks the export; the sync hook rewrites it on the next full sync, at the next session start. Escalate only if it is still reported a day from now, which would mean the export is frozen rather than trailing." warn fork
                     ;;
                 export-frozen)
-                    add "Tracker fork: the export is frozen, not merely trailing — $detail. Nothing is blocking it from the jsonl side, yet .beads/issues.jsonl has not been rewritten in over $((FORK_EXPORT_GRACE / 3600))h while the database has issues it lacks, so the committed jsonl and the GitHub issue view are stale. Look for 'jsonl export (rc=' lines in $synclog, and check that the installed sync hook is current and that scripts/bd-export-jsonl can write the file (permissions, disk)." error fork
+                    add "Tracker fork: the export is frozen, not merely trailing — $detail. Nothing is blocking it from the jsonl side, yet .beads/issues.jsonl has not been rewritten in over $((FORK_EXPORT_GRACE / 3600))h while the database has issues it lacks, so the local jsonl and whatever reads it are stale. Look for 'jsonl export (rc=' lines in $synclog, and check that the installed sync hook is current and that scripts/bd-export-jsonl can write the file (permissions, disk)." error fork
                     ;;
                 *)
                     add "Tracker fork: .beads/issues.jsonl and the local Dolt store hold different issues — $detail. Nothing will repair this automatically: the installed sync hook is not the copy templates/ ships, so it does not run scripts/bd-reconcile-fork (see the hook finding above, which has the reinstall command). $repair" error fork
@@ -632,53 +831,9 @@ if [ -n "$beads_db" ] && [ -f "$beads_db/issues.jsonl" ] && command -v jq >/dev/
     fi
 fi
 
-# --- 7. review backlog -----------------------------------------------------
-if [ -n "$beads_repo" ]; then
-    review=$(bd list --status=in_review --limit 0 --json 2>/dev/null || true)
-    if [ -n "$review" ]; then
-        n=$(printf '%s' "$review" | jq -r 'length' 2>/dev/null || echo 0)
-        cutoff=$(( now - STALE_REVIEW_DAYS * 86400 ))
-        stale_n=$(printf '%s' "$review" | jq -r --argjson c "$cutoff" \
-            '[.[] | select((.updated_at | sub("\\.[0-9]+"; "") | strptime("%Y-%m-%dT%H:%M:%SZ") | mktime) < $c)] | length' 2>/dev/null || echo 0)
-        if [ "${n:-0}" -gt "$REVIEW_BACKLOG_MAX" ]; then
-            add "in_review backlog is $n beads (soft cap $REVIEW_BACKLOG_MAX), $stale_n of them untouched for over $STALE_REVIEW_DAYS days. in_review means 'PR open'; beads only leave it when a merged PR delivery-cites the bead id. Run scripts/bd-sweep-merged --search-citing for a dry-run report." warn backlog
-        elif [ "${stale_n:-0}" -gt 0 ]; then
-            add "$stale_n in_review beads have been untouched for over $STALE_REVIEW_DAYS days — their PRs likely merged without delivery-citing the bead id. Run scripts/bd-sweep-merged --search-citing." warn backlog
-        fi
-    fi
-fi
+# --- 7. review backlog: a target now (measure_targets) ---------------------
 
-# --- 11. open backlog: growth and stale share --------------------------------
-# One count query (sub-second warm) plus a local one-line-per-day history, so
-# growth needs no second tracker read. The history is this machine's view; it
-# is a trend, not an audit, and a missing day just widens the window.
-if [ -n "$beads_repo" ]; then
-    counts=$(bd sql --json "select count(*) n, coalesce(sum(updated_at < now() - interval $OPEN_STALE_DAYS day), 0) s from issues where status='open'" 2>/dev/null || true)
-    open_n=$(printf '%s' "$counts" | jq -r '.[0].n // empty' 2>/dev/null || true)
-    stale_open=$(printf '%s' "$counts" | jq -r '.[0].s // empty' 2>/dev/null || true)
-    case "$open_n$stale_open" in
-        ''|*[!0-9]*) ;;  # unreadable: skip, never a finding about nothing
-        *)
-            today=$(date -u +%Y-%m-%d)
-            mkdir -p "$(dirname "$OPEN_HISTORY")" 2>/dev/null || true
-            if ! grep -q "^$today	" "$OPEN_HISTORY" 2>/dev/null; then
-                printf '%s\t%s\n' "$today" "$open_n" >> "$OPEN_HISTORY" 2>/dev/null || true
-            fi
-            base=$(open_backlog_baseline "$OPEN_HISTORY" "$now")
-            share=$(( open_n > 0 ? stale_open * 100 / open_n : 0 ))
-            if [ -n "$base" ]; then
-                base_d=${base%%	*}; base_n=${base##*	}
-                grew=$(( open_n - base_n ))
-                if [ "$grew" -gt "$OPEN_GROWTH_MAX" ]; then
-                    add "Open backlog grew by $grew beads since $base_d ($base_n -> $open_n; soft cap $OPEN_GROWTH_MAX a week): filing is outrunning the drain. $share% of open beads are untouched for $OPEN_STALE_DAYS+ days." warn open-backlog
-                fi
-            fi
-            if [ "$share" -gt "$OPEN_STALE_SHARE_MAX" ]; then
-                add "$stale_open of $open_n open beads ($share%, soft cap $OPEN_STALE_SHARE_MAX%) are untouched for $OPEN_STALE_DAYS+ days: debt nobody picks up and dead weight look the same until someone checks. Read the oldest against origin/main, then close, defer or stamp them." warn open-backlog
-            fi
-            ;;
-    esac
-fi
+# --- 11. open backlog: a target now (measure_targets) ----------------------
 
 # --- 8. setup distribution: the rest of what we copy out -------------------
 # Check 4 above covers the sync hook, which is one of THREE files this repo
@@ -813,7 +968,23 @@ if [ -n "$beads_repo" ] && [ -d "$beads_repo/.git" ]; then
         off-main)
             cv_where="a detached HEAD"
             [ -n "$CV_BRANCH" ] && cv_where="branch '$CV_BRANCH'"
-            add "Shared tracker checkout $beads_repo is on $cv_where, not main. The sync hook only commits the jsonl export and converges on main, so this machine's export does not publish and its tracker scripts do not update. Switch it back ('git -C $beads_repo switch main'); branch work belongs in a worktree under .mr-worktrees/." warn checkout
+            add "Shared tracker checkout $beads_repo is on $cv_where, not main. The sync hook only commits and converges on main, so this machine's interaction records do not publish and its tracker scripts do not update. Switch it back ('git -C $beads_repo switch main'); branch work belongs in a worktree under .worktrees/." warn checkout
+            ;;
+    esac
+fi
+
+# --- 13. the checkout's own commits reach GitHub ----------------------------
+# See git_push_verdict. The marker is named after the workspace, as the sync
+# hook names it: the directory that holds the tracker checkout.
+if [ -n "$beads_repo" ]; then
+    gp_marker="$HOME/.claude/logs/beads-git-push-failing-$(basename "$(dirname "$beads_repo")")"
+    git_push_verdict "$gp_marker" "$now" "$GIT_PUSH_FAIL_HOURS"
+    case "$GP_VERDICT" in
+        failing)
+            add "The sync hook has not been able to push the shared tracker checkout to GitHub for ${GP_HOURS}h (since $GP_SINCE): ${GP_REASON:-no reason recorded}. This machine's interaction records and setup heartbeat are not reaching the team, and commits that cannot be pushed pile up in $beads_repo/.git. The reason is repeated on every 'git push of main FAILED' line in $synclog; SETUP.md \"The sync hook cannot push the checkout\" says what to do for each kind." warn git-push
+            ;;
+        unknown)
+            add "The sync hook left a failed-push marker this script cannot read ($gp_marker): its first line is not a time. The hook and bd-health are probably at different versions; converge the checkout, then remove the file if the next sync's push works." info git-push
             ;;
     esac
 fi
@@ -825,19 +996,24 @@ if [ "$JSON" = 1 ]; then
 fi
 
 if [ "${#findings[@]}" -eq 0 ]; then
-    [ "$QUIET" = 1 ] || echo "bd-health: tracker healthy (sync, hook, sweep, version, backlog, setup all nominal)."
-    exit 0
+    [ "$QUIET" = 1 ] || echo "bd-health: tracker healthy (sync, hook, sweep, version, setup all nominal)."
+else
+    msg="bd-health: ${#findings[@]} tracker problem(s) found:"
+    for f in "${findings[@]}"; do
+        msg="$msg
+  - $f"
+    done
+
+    printf '%s\n' "$msg"
+    mkdir -p "$HOME/.claude/logs" 2>/dev/null
+    { date '+--- %Y-%m-%dT%H:%M:%S'; printf '%s\n' "$msg"; } \
+        >> "$HOME/.claude/logs/beads-health.log" 2>/dev/null
 fi
 
-msg="bd-health: ${#findings[@]} tracker problem(s) found:"
-for f in "${findings[@]}"; do
-    msg="$msg
-  - $f"
-done
-
-printf '%s\n' "$msg"
-mkdir -p "$HOME/.claude/logs" 2>/dev/null
-{ date '+--- %Y-%m-%dT%H:%M:%S'; printf '%s\n' "$msg"; } \
-    >> "$HOME/.claude/logs/beads-health.log" 2>/dev/null
+# A full run by hand ends with the targets; the session hook never sees them.
+if [ "$MODE" = all ] && [ -n "$beads_repo" ]; then
+    measure_targets
+    print_targets
+fi
 
 exit 0

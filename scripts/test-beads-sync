@@ -243,6 +243,19 @@ pin_check "a socket under this repo is kept" \
     "$(pin_env "$TMP/pin/nosock" "$TMP/pin/nosock/.beads/custom.sock")"
 
 echo
+echo "drop_session_posture:"
+
+# A read-only session (BD_READONLY=1) must not make the hook read-only: bd
+# refuses the sweep's closes and the fork heal's imports under it. The
+# subshell keeps the export out of the later cases.
+got=$(BD_READONLY=1; export BD_READONLY; drop_session_posture; printf '%s' "${BD_READONLY:-unset}")
+if [ "$got" = unset ]; then pass "an inherited BD_READONLY is dropped"; else fail "an inherited BD_READONLY is dropped (got $got)"; fi
+got=$(unset BD_READONLY; drop_session_posture; printf '%s|%s' "$?" "${BD_READONLY:-unset}")
+if [ "$got" = "0|unset" ]; then pass "nothing to drop is not an error"; else fail "nothing to drop is not an error (got $got)"; fi
+got=$(BD_READONLY=1 BEADS_SYNC_LIB=1 sh -c '. "$0"; printf "%s" "${BD_READONLY:-unset}"' "$HOOK")
+if [ "$got" = unset ]; then pass "the hook drops it before it runs anything"; else fail "the hook drops it before it runs anything (got $got)"; fi
+
+echo
 echo "fsck_probe_due:"
 
 probe_check() {
@@ -272,6 +285,31 @@ probe_check "a marker older than the window: probe again" 0 "$TMP/old-marker" 24
 # A window of 0 disables the skip entirely (the operator opt-out), so a fresh
 # marker still probes.
 probe_check "window 0: always probe" 0 "$TMP/fresh-marker" 0
+
+echo
+echo "pull_refused_dirty_config:"
+
+# Verbatim from the log of 2026-11-30.
+DIRTY_CONFIG="Pulling from Dolt remote...
+Error: failed to commit pending changes before pull: refusing to auto-commit 1 dirty internal config key(s) before pull: status.custom; only user kv.* keys auto-commit before a pull (GH#2455) — commit or revert these explicitly with \`bd dolt commit\` first"
+pull_refused_dirty_config "$DIRTY_CONFIG" \
+    && pass "the refusal over an uncommitted config key is recognised" \
+    || fail "the refusal over an uncommitted config key is recognised"
+[ "$(dirty_config_keys "$DIRTY_CONFIG")" = "status.custom" ] \
+    && pass "and the key it names is read out" \
+    || fail "and the key it names is read out (got '$(dirty_config_keys "$DIRTY_CONFIG")')"
+[ "$(dirty_config_keys "refusing to auto-commit 2 dirty internal config key(s) before pull: issue_prefix, status.custom; only user")" = "issue_prefix, status.custom" ] \
+    && pass "several keys are read out as bd printed them" \
+    || fail "several keys are read out as bd printed them"
+pull_refused_dirty_config "Error: pull failed: merge conflict in table issues" \
+    && fail "a merge conflict is not this refusal" \
+    || pass "a merge conflict is not this refusal"
+pull_refused_dirty_config "ssh: connect to host github.com port 22: Network is unreachable" \
+    && fail "a network failure is not this refusal" \
+    || pass "a network failure is not this refusal"
+[ -z "$(dirty_config_keys "Error: pull failed: merge conflict in table issues")" ] \
+    && pass "no key is invented for another failure" \
+    || fail "no key is invented for another failure"
 
 echo
 echo "push_is_rejected_nonff:"
@@ -538,6 +576,40 @@ if [ "$got" = 4 ]; then pass "an upstream without the file keeps every local rec
 fresh_clone "$G/i2"
 got=$(cd "$G/i2" && interactions_local_only origin/main)
 if [ -z "$got" ]; then pass "nothing local means nothing carried"; else fail "clean clone carried: $got"; fi
+
+# --- why a git push was refused --------------------------------
+echo "git_push_reason:"
+reason() { printf '%s\n' "$1" | git_push_reason; }
+GH001_OUT="remote: error: Trace: 0a1b2c
+remote: error: See https://gh.io/lfs for more information.
+remote: error: File .beads/issues.jsonl is 112.45 MB; this exceeds GitHub's file size limit of 100.00 MB
+remote: error: File .beads/issues.jsonl is 112.45 MB; this exceeds GitHub's file size limit of 100.00 MB
+remote: error: GH001: Large files detected. You may want to try Git Large File Storage - https://git-lfs.github.com.
+To github.com:acme/beads.git
+ ! [remote rejected]   main -> main (pre-receive hook declined)
+error: failed to push some refs to 'github.com:acme/beads.git'"
+got=$(reason "$GH001_OUT")
+case "$got" in
+    *"File .beads/issues.jsonl is 112.45 MB; this exceeds GitHub's file size limit of 100.00 MB; GH001: Large files detected."*) pass "the remote's own lines are the reason, the file and GH001 among them" ;;
+    *) fail "the remote's own lines are the reason: got '$got'" ;;
+esac
+[ "$(printf '%s' "$got" | grep -o '112.45 MB' | grep -c .)" = 1 ] && pass "a line the remote repeats is said once" || fail "a repeated line is repeated: '$got'"
+case "$got" in *"  "*) fail "trailing blanks are kept: '$got'" ;; *) pass "trailing blanks are dropped" ;; esac
+NONFF_OUT="To github.com:acme/beads.git
+ ! [rejected]            main -> main (non-fast-forward)
+error: failed to push some refs to 'github.com:acme/beads.git'
+hint: Updates were rejected because the tip of your current branch is behind"
+got=$(reason "$NONFF_OUT")
+case "$got" in
+    "! [rejected]            main -> main (non-fast-forward); error: failed to push some refs to 'github.com:acme/beads.git'") pass "without remote errors, git's own refusal lines" ;;
+    *) fail "without remote errors, git's own refusal lines: got '$got'" ;;
+esac
+got=$(reason "ssh: connect to host github.com port 22: Operation timed out
+fatal: Could not read from remote repository.")
+[ "$got" = "fatal: Could not read from remote repository." ] && pass "otherwise git's last line" || fail "otherwise git's last line: got '$got'"
+[ "$(reason "")" = "no output from git" ] && pass "no output is said, not left blank" || fail "no output: got '$(reason "")'"
+long=$(printf 'remote: error: %0600d' 0)
+[ "$(reason "$long" | wc -c | tr -d ' ')" -le 501 ] && pass "a very long reason is cut" || fail "a very long reason is not cut"
 
 echo
 if [ "$failures" -eq 0 ]; then

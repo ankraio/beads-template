@@ -18,7 +18,7 @@
 #   issue record(s) absent from the local Dolt store (...); refusing to overwrite.
 #
 # The refusal is right and the consequence is not: the export stays frozen from
-# that moment on, so the committed jsonl and the GitHub issue view stop tracking
+# that moment on, so the local jsonl and whatever reads it stop tracking
 # reality, and every mutating bd command prints the warning that everyone
 # scrolls past. Nothing clears it but a human reconcile. That is why the fork
 # healed by hand on three consecutive days, and was back within a day each

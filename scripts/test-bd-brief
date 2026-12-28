@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/bd-brief, with a fake bd on PATH. No tracker, no
+# network.
+#
+# What they pin, in order of what would hurt most if it broke:
+#   1. the newest state comes first: the newest comment is printed above the
+#      description, and a correction at the top of the description is printed
+#      above everything but the title
+#   2. a correction that only lives in a comment is never hidden: it is flagged
+#      and shown even when it is not among the newest comments, and the flag
+#      goes away once the top was corrected or checked
+#   3. a long bead stays short enough to read whole, and says what it left out
+#   4. a bead it cannot read is an error, and comments it cannot read are said
+#      to be missing, never shown as "no comments"
+#
+# Run: scripts/test-bd-brief
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+BRIEF="$SCRIPT_DIR/bd-brief"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+mkdir -p "$TMP/bin"
+cp "$SCRIPT_DIR/testdata/fake-bd-head" "$TMP/bin/bd"
+chmod +x "$TMP/bin/bd"
+export BD_BIN="$TMP/bin/bd" FAKE_BD_DB="$TMP/db.json" FAKE_BD_CALLS="$TMP/calls.log"
+export BD_HEAD_TODAY=2026-11-30
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+# has <description> <needle> <text>   /   lacks <description> <needle> <text>
+has() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "missing: $2" ;; esac; }
+lacks() { case "$3" in *"$2"*) fail "$1" "should not contain: $2" ;; *) pass "$1" ;; esac; }
+# before <description> <first> <second> <text>: <first> is printed above <second>
+before() {
+    first=$(printf '%s' "$4" | grep -n -F -- "$2" | head -1 | cut -d: -f1)
+    second=$(printf '%s' "$4" | grep -n -F -- "$3" | head -1 | cut -d: -f1)
+    if [ -n "$first" ] && [ -n "$second" ] && [ "$first" -lt "$second" ]; then pass "$1"
+    else fail "$1" "wanted '$2' (line ${first:-none}) above '$3' (line ${second:-none})"; fi
+}
+
+python3 - "$FAKE_BD_DB" <<'SEED'
+import json, sys
+
+def comment(day, text, hour="10"):
+    return {"author": "agent", "text": text, "created_at": f"2026-{day}T{hour}:00:00Z"}
+
+issues = {
+    # six comments, the fourth takes the description's claim back
+    "acme-plain": {"title": "Browser updates break the nightly export job", "status": "open",
+                    "priority": 2, "issue_type": "bug", "created_at": "2026-08-31T09:00:00Z",
+                    "updated_at": "2026-08-31T09:30:00Z", "labels": ["area:ops"],
+                    "description": "ORIGINAL CLAIM: browser updates cause it. Fix: a longer SSH retry.",
+                    "notes": "NOTE TEXT kept by an agent"},
+    # the top carries the correction, written by bd-correct
+    "acme-fixed": {"title": "The nightly export fails when the disk is full",
+                    "status": "open", "priority": 2, "issue_type": "bug",
+                    "created_at": "2026-08-31T09:00:00Z", "updated_at": "2026-11-20T09:30:00Z",
+                    "description": "Now known (2026-11-20): the cause is one full disk.\n\n"
+                                   "ORIGINAL CLAIM: browser updates cause it."},
+    # the correction-like comment was read and the top was found to hold
+    "acme-held": {"title": "A title that still holds", "status": "open", "priority": 3, "issue_type": "task",
+                   "created_at": "2026-10-01T09:00:00Z", "updated_at": "2026-10-01T09:00:00Z",
+                   "description": "DESCRIPTION THAT HOLDS"},
+    "acme-closed": {"title": "A closed bead", "status": "closed", "priority": 2, "issue_type": "bug",
+                     "created_at": "2026-09-01T09:00:00Z", "updated_at": "2026-09-03T09:00:00Z",
+                     "closed_at": "2026-09-03T09:00:00Z", "close_reason": "CLOSE REASON: fixed by api#1",
+                     "description": "closed description"},
+    "acme-huge": {"title": "A very long bead", "status": "open", "priority": 1, "issue_type": "bug",
+                   "created_at": "2026-09-01T09:00:00Z", "updated_at": "2026-09-01T09:00:00Z",
+                   "description": "HUGE DESCRIPTION START " + "d" * 12000 + " HUGE DESCRIPTION END"},
+    "acme-fresh": {"title": "Filed today", "status": "open", "priority": 2, "issue_type": "task",
+                    "created_at": "2026-11-30T08:00:00Z", "updated_at": "2026-11-30T08:00:00Z",
+                    "description": "fresh description"},
+}
+comments = {
+    "acme-plain": [
+        comment("08-31", "OLDEST COMMENT first look"),
+        comment("09-02", "second comment"),
+        comment("09-05", "verify 2026-09-05 VALID: still reproduces on main"),
+        comment("11-03", "CORRECTION-IN-LOG: the original diagnosis was wrong, it is the full disk"),
+        comment("11-04", "fifth comment"),
+        comment("11-05", "sixth comment"),
+        comment("11-06", "NEWEST COMMENT latest state"),
+    ],
+    "acme-fixed": [
+        comment("11-03", "the original diagnosis was wrong, it is the full disk"),
+        comment("11-20", "CORRECTION 2026-11-20: the cause is one full disk.\n"
+                         "bd-correct: this line is now at the top of the description."),
+    ],
+    "acme-held": [
+        comment("10-05", "my earlier comment was wrong about the pod name"),
+        comment("10-06", "head-check 2026-10-06: the title and description still hold. The 10-05 comment "
+                         "corrects an earlier comment."),
+    ],
+    "acme-huge": [comment("10-%02d" % day, ("COMMENT %02d " % day) + "c" * 1500) for day in range(1, 31)],
+}
+json.dump({"issues": issues, "comments": comments}, open(sys.argv[1], "w"))
+SEED
+
+echo "newest state first"
+out=$("$BRIEF" acme-plain); rc=$?
+[ "$rc" = 0 ] && pass "exit 0" || fail "exit 0" "got $rc"
+has "the state line carries type, priority, status and age" "acme-plain | bug P2 | open | filed 2026-08-31, 91 days ago" "$out"
+has "last activity is the newest comment, not updated_at" "last activity 2026-11-06, 24 days ago" "$out"
+before "the newest comment is above the description" "NEWEST COMMENT latest state" "ORIGINAL CLAIM" "$out"
+before "the title is above the newest comment" "Browser updates break" "NEWEST COMMENT latest state" "$out"
+before "newest comments are newest first" "NEWEST COMMENT latest state" "sixth comment" "$out"
+has "it says how many comments it shows" "NEWEST COMMENTS (3 of 7), newest first" "$out"
+lacks "the oldest comment is not shown by default" "OLDEST COMMENT first look" "$out"
+has "it says how many it left out and how to read them" "OLDER COMMENTS: 4 not shown (2026-08-31 to 2026-11-03). All of them: bd-brief acme-plain --full" "$out"
+has "the last verify verdict is shown" "verify 2026-09-05 VALID" "$out"
+has "the notes are shown" "NOTE TEXT kept by an agent" "$out"
+before "the notes are above the description" "NOTE TEXT kept by an agent" "ORIGINAL CLAIM" "$out"
+
+echo "a correction that only lives in a comment"
+has "it is flagged" "CHECK BEFORE RELYING ON THE TOP" "$out"
+has "the flag names the day" "1 later comment (2026-11-03) reads like a correction" "$out"
+has "the flag says how to fix the top" 'bd-correct acme-plain "<what we know now>"' "$out"
+has "the correcting comment is shown although it is not among the newest three" "CORRECTION-IN-LOG" "$out"
+has "it is marked" "[! 2026-11-03 agent]" "$out"
+before "the correcting comment is above the description" "CORRECTION-IN-LOG" "ORIGINAL CLAIM" "$out"
+has "an old unchecked bead says its cause is a lead" "Treat its cause as a lead" "$out"
+
+echo "a corrected top"
+out=$("$BRIEF" acme-fixed)
+has "the Now known line has its own section" "NOW KNOWN" "$out"
+before "the correction is above the comments" "2026-11-20: the cause is one full disk." "COMMENTS" "$out"
+before "the correction is above the original description" "2026-11-20: the cause is one full disk." "ORIGINAL CLAIM" "$out"
+lacks "an answered correction is not flagged" "CHECK BEFORE RELYING ON THE TOP" "$out"
+lacks "the Now known line is not printed twice" "Now known (2026-11-20)" "$out"
+lacks "a bead checked ten days ago is not called unchecked" "Treat its cause as a lead" "$out"
+
+echo "a top that was checked and holds"
+out=$("$BRIEF" acme-held)
+lacks "a head-check stamp clears the flag" "CHECK BEFORE RELYING ON THE TOP" "$out"
+has "the description is still printed" "DESCRIPTION THAT HOLDS" "$out"
+
+echo "a closed bead"
+out=$("$BRIEF" acme-closed)
+has "the close reason is shown" "CLOSE REASON: fixed by api#1" "$out"
+has "the close date is shown" "CLOSED 2026-09-03" "$out"
+lacks "a closed bead is not called unchecked" "Treat its cause as a lead" "$out"
+
+echo "a long bead"
+out=$("$BRIEF" acme-huge)
+size=$(printf '%s' "$out" | wc -c | tr -d ' ')
+[ "$size" -lt 6500 ] && pass "a 57 KB bead prints under 6.5 KB ($size bytes)" || fail "a long bead stays short" "$size bytes"
+has "the description start is kept" "HUGE DESCRIPTION START" "$out"
+lacks "the description end is cut" "HUGE DESCRIPTION END" "$out"
+has "a cut says how much it left out" "characters]" "$out"
+has "the newest comment is shown" "COMMENT 30" "$out"
+lacks "an old comment is not" "COMMENT 05" "$out"
+out=$("$BRIEF" acme-huge --full)
+has "--full keeps the end of the description" "HUGE DESCRIPTION END" "$out"
+has "--full shows every comment" "COMMENT 05" "$out"
+before "--full is still newest first" "COMMENT 30" "COMMENT 05" "$out"
+lacks "--full leaves nothing out" "not shown" "$out"
+out=$("$BRIEF" acme-plain --comments 1)
+lacks "--comments 1 shows one comment" "sixth comment" "$out"
+
+echo "what it cannot read"
+out=$("$BRIEF" acme-nope 2>&1); rc=$?
+[ "$rc" = 1 ] && pass "an unknown bead exits 1" || fail "an unknown bead exits 1" "got $rc"
+has "and says which" "acme-nope" "$out"
+out=$(FAKE_BD_FAIL=comments "$BRIEF" acme-plain 2>&1); rc=$?
+[ "$rc" = 0 ] && pass "unreadable comments still print the bead" || fail "unreadable comments still print the bead" "got $rc"
+has "and say the comments are missing" "COMMENTS could not be read" "$out"
+lacks "and never claim there are none" "0 comments" "$out"
+out=$("$BRIEF" 2>&1); rc=$?
+[ "$rc" = 2 ] && pass "no id is a usage error" || fail "no id is a usage error" "got $rc"
+
+echo "several beads, and through a symlink"
+out=$("$BRIEF" acme-fresh acme-closed)
+has "the first bead is printed" "Filed today" "$out"
+has "the second bead is printed" "A closed bead" "$out"
+lacks "a bead filed today is not called unchecked" "Treat its cause as a lead" "$out"
+has "a bead filed today says so" "filed 2026-11-30, today" "$out"
+ln -s "$BRIEF" "$TMP/bin/bd-brief"
+out=$("$TMP/bin/bd-brief" acme-fresh 2>&1); rc=$?
+[ "$rc" = 0 ] && pass "it runs through a symlink on PATH" || fail "it runs through a symlink on PATH" "rc $rc: $out"
+
+echo "it never writes"
+if grep -qE '^(update|comment|close|create) ' "$FAKE_BD_CALLS"; then
+    fail "bd-brief made a write call" "$(grep -E '^(update|comment|close|create) ' "$FAKE_BD_CALLS" | head -1)"
+else pass "only show and comments were called"; fi
+
+echo
+if [ "$FAILED" = 0 ]; then echo "test-bd-brief: all passed"; else echo "test-bd-brief: $FAILED FAILED"; exit 1; fi

@@ -194,7 +194,10 @@ printf 'settings\n' > "$SMOKE/repo/templates/workspace-settings.json"
 # write. Only the redirected HOME (no install record) stood between this
 # suite and that file before this line existed.
 mkdir -p "$SMOKE/repo/.beads"
-smoke_run() { HOME="$SMOKE/home" BEADS_DIR="$SMOKE/repo/.beads" "$HERE/bd-setup-sync" "$SMOKE/repo" --no-publish "$@" 2>&1; }
+# BD_SETUP_TOOLS_BIN keeps the run out of the real directory bd lives in: the
+# tests must never leave a link on the machine that runs them.
+mkdir -p "$SMOKE/bin"
+smoke_run() { HOME="$SMOKE/home" BEADS_DIR="$SMOKE/repo/.beads" BD_SETUP_TOOLS_BIN="$SMOKE/bin" "$HERE/bd-setup-sync" "$SMOKE/repo" --no-publish "$@" 2>&1; }
 
 out=$(smoke_run); rc=$?
 case "$out" in
@@ -273,6 +276,67 @@ if grep -q 'revised upstream' "$SMOKE/CLAUDE.md"; then
 else
     bad "--apply updates a stale artifact" "the workspace CLAUDE.md was not updated"
 fi
+
+# --- link_tools -------------------------------------------------------------
+# bd-brief, bd-correct, bd-park, bd-find and bd-ready are linked next to bd. What matters is what it must
+# never do: replace something that is not its own, or leave the smoke run's
+# scratch repo linked into a real directory.
+LT="$TMP/lt"; mkdir -p "$LT/repo/scripts" "$LT/other/scripts" "$LT/bin"
+for tool in bd-brief bd-correct bd-park bd-find bd-ready; do
+    printf '#!/bin/sh\necho %s\n' "$tool" > "$LT/repo/scripts/$tool"; chmod +x "$LT/repo/scripts/$tool"
+    printf '#!/bin/sh\necho other\n' > "$LT/other/scripts/$tool"; chmod +x "$LT/other/scripts/$tool"
+done
+is "tools are linked where there is nothing" \
+   "bd-brief linked bd-correct linked bd-park linked bd-find linked bd-ready linked " "$(link_tools "$LT/repo" "$LT/bin" | tr '\n' ' ')"
+is "the link runs the checkout's script" bd-brief "$("$LT/bin/bd-brief")"
+is "a second run changes nothing" \
+   "bd-brief ok bd-correct ok bd-park ok bd-find ok bd-ready ok " "$(link_tools "$LT/repo" "$LT/bin" | tr '\n' ' ')"
+
+# Another tracker's checkout linked it first: it works for both, so it stays.
+rm "$LT/bin/bd-brief"; ln -s "$LT/other/scripts/bd-brief" "$LT/bin/bd-brief"
+is "a link that resolves to another checkout is kept" \
+   "bd-brief kept bd-correct ok bd-park ok bd-find ok bd-ready ok " "$(link_tools "$LT/repo" "$LT/bin" | tr '\n' ' ')"
+is "and still points where it did" other "$("$LT/bin/bd-brief")"
+
+# A checkout that moved leaves a dangling link, which helps nobody.
+rm "$LT/bin/bd-brief"; ln -s "$LT/gone/scripts/bd-brief" "$LT/bin/bd-brief"
+is "a dangling link is replaced" \
+   "bd-brief linked bd-correct ok bd-park ok bd-find ok bd-ready ok " "$(link_tools "$LT/repo" "$LT/bin" | tr '\n' ' ')"
+is "and now runs the checkout's script" bd-brief "$("$LT/bin/bd-brief")"
+
+rm "$LT/bin/bd-correct"; printf 'somebody else wrote this\n' > "$LT/bin/bd-correct"
+is "a regular file of that name is never replaced" \
+   "bd-brief ok bd-correct blocked bd-park ok bd-find ok bd-ready ok " "$(link_tools "$LT/repo" "$LT/bin" | tr '\n' ' ')"
+is "and is untouched" "somebody else wrote this" "$(cat "$LT/bin/bd-correct")"
+
+rm "$LT/repo/scripts/bd-correct" "$LT/bin/bd-correct"
+is "a checkout that does not have the tool yet links nothing for it" \
+   "bd-brief ok bd-correct missing bd-park ok bd-find ok bd-ready ok " "$(link_tools "$LT/repo" "$LT/bin" | tr '\n' ' ')"
+[ ! -e "$LT/bin/bd-correct" ] && ok "and leaves no link behind" || bad "and leaves no link behind" "a link was made"
+
+is "a directory that cannot be written says so" \
+   "bd-brief unwritable bd-correct missing bd-park unwritable bd-find unwritable bd-ready unwritable " "$(link_tools "$LT/repo" "$LT/no-such-dir" | tr '\n' ' ')"
+
+# The full run links from the repo it was given into BD_SETUP_TOOLS_BIN, says
+# so once, and is quiet about it afterwards.
+mkdir -p "$SMOKE/repo/scripts"
+printf '#!/bin/sh\necho smoke\n' > "$SMOKE/repo/scripts/bd-brief"; chmod +x "$SMOKE/repo/scripts/bd-brief"
+out=$(smoke_run)
+case "$out" in
+    *"bd-brief: linked into $SMOKE/bin"*) ok "a full run links a tool the checkout has" ;;
+    *) bad "a full run links a tool the checkout has" "$out" ;;
+esac
+is "the link is where BD_SETUP_TOOLS_BIN says" smoke "$("$SMOKE/bin/bd-brief" 2>&1)"
+out=$(smoke_run)
+case "$out" in
+    *"linked into"*) bad "a second full run does not report the link again" "$out" ;;
+    *) ok "a second full run does not report the link again" ;;
+esac
+out=$(HOME="$SMOKE/home" BEADS_DIR="$SMOKE/repo/.beads" BD_SETUP_TOOLS_BIN="" "$HERE/bd-setup-sync" "$SMOKE/repo" --no-publish 2>&1)
+case "$out" in
+    *"unbound variable"*|*"NOT LINKED"*) bad "an empty BD_SETUP_TOOLS_BIN switches linking off" "$out" ;;
+    *) ok "an empty BD_SETUP_TOOLS_BIN switches linking off" ;;
+esac
 
 # --- machine_id -------------------------------------------------------------
 MID=$(machine_id)

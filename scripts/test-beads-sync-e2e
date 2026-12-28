@@ -178,7 +178,9 @@ g clone -q "$GW/origin.git" "$GW/other" 2>/dev/null
 (
     cd "$GW/other" && g checkout -q -b main 2>/dev/null
     mkdir -p .beads && echo "seed" >ledger.txt && echo "notes" >notes.txt
-    echo '{"id":"acme-1"}' >.beads/issues.jsonl
+    # The issues export is a local, ignored file; the
+    # interaction records are what the hook commits.
+    echo '/.beads/issues.jsonl' >.gitignore
     echo '{"id":"int-seed"}' >.beads/interactions.jsonl
     g add -A && g commit -qm seed && g push -q origin main
 )
@@ -221,7 +223,7 @@ echo "run 9: a hand commit since landed through a PR (same patch) -> converges w
 ( cd "$REPO" && echo "a note" >>notes.txt && g commit -qam "docs: hand note" )
 h9full=$(git -C "$REPO" rev-parse HEAD)
 g -C "$GW/other" fetch -q "$REPO" "$h9full" 2>/dev/null
-other "g cherry-pick -x $h9full >/dev/null && echo '{\"id\":\"acme-2\"}' >>.beads/issues.jsonl && g commit -qam 'chore: sync issue export'"
+other "g cherry-pick -x $h9full >/dev/null && echo '{\"id\":\"int-up-9\"}' >>.beads/interactions.jsonl && g commit -qam 'chore: sync issue export'"
 sh "$HOOK" "$REPO" >"$T/out9" 2>&1
 at_origin && ok "main converged to origin/main" || { bad "main did not converge"; cat "$T/out9"; grep 'not resetting' "$LOG" | tail -1; }
 grep -q 'dropping 1 non-export commit(s) already on origin/main' "$LOG" && ok "drop of an upstreamed commit logged" || bad "drop line"
@@ -244,18 +246,28 @@ grep -q 'int-local-2' "$REPO/.beads/interactions.jsonl" && grep -q 'int-up-2' "$
 # failed export must not cost the convergence below it.
 mkdir -p "$REPO/scripts"
 
-echo "run 11: the hook refreshes the jsonl through bd-export-jsonl and commits the result"
+echo "run 11: the hook refreshes the local export through bd-export-jsonl and commits only the interaction records"
 cat >"$REPO/scripts/bd-export-jsonl" <<'STUB'
 #!/bin/sh
 echo '{"id":"acme-exported"}' >>"$BEADS_DIR/issues.jsonl"
 STUB
 chmod +x "$REPO/scripts/bd-export-jsonl"
+echo '{"id":"int-local-11"}' >>"$REPO/.beads/interactions.jsonl"
 sh "$HOOK" "$REPO" >"$T/out11" 2>&1
 at_origin && ok "main converged to origin/main" || { bad "main did not converge"; cat "$T/out11"; }
-git -C "$REPO" show origin/main:.beads/issues.jsonl | grep -q acme-exported \
-    && ok "the refreshed export reached origin" || { bad "the export was not committed"; cat "$T/out11"; }
+grep -q acme-exported "$REPO/.beads/issues.jsonl" && ok "the export was refreshed on disk" || bad "the export was not written"
+# The file passed GitHub's 100 MB limit in the tracker this grew in, and
+# every push that carried it was refused, so it must never be staged again.
+git -C "$REPO" cat-file -e origin/main:.beads/issues.jsonl 2>/dev/null \
+    && { bad "the issues export was committed and pushed"; cat "$T/out11"; } || ok "the issues export is not on origin"
+[ -z "$(git -C "$REPO" ls-files .beads/issues.jsonl)" ] && ok "nor tracked locally" || bad "the issues export is tracked"
+[ -z "$(git -C "$REPO" status --porcelain -- .beads)" ] && ok "and .beads is clean after the sync" || { bad ".beads is dirty"; git -C "$REPO" status --porcelain -- .beads; }
+git -C "$REPO" show origin/main:.beads/interactions.jsonl | grep -q int-local-11 \
+    && ok "the interaction record reached origin" || { bad "the interaction record was not published"; cat "$T/out11"; }
 [ "$(git -C "$REPO" log -1 --format=%s origin/main)" = "chore: sync issue export" ] \
     && ok "committed as an export commit" || bad "wrong commit subject on the export"
+[ "$(git -C "$REPO" log -1 --format= --name-only origin/main | grep -c .)" = 1 ] \
+    && ok "one file in that commit" || bad "the export commit touches $(git -C "$REPO" log -1 --format= --name-only origin/main | tr '\n' ' ')"
 grep -q WARNING "$T/out11" && { bad "no WARNING for a good export"; cat "$T/out11"; } || ok "no WARNING for a good export"
 
 echo "run 12: a failed export is logged out loud, and the git convergence still runs"
@@ -264,19 +276,136 @@ cat >"$REPO/scripts/bd-export-jsonl" <<'STUB'
 echo 'bd-export-jsonl: bd export failed (rc=1): invalid connection' >&2
 exit 1
 STUB
-other 'echo "{\"id\":\"acme-upstream-12\"}" >>.beads/issues.jsonl && g commit -qam "chore: sync issue export"'
+other 'echo "{\"id\":\"int-up-12\"}" >>.beads/interactions.jsonl && g commit -qam "chore: sync issue export"'
 sh "$HOOK" "$REPO" >"$T/out12" 2>&1
 grep -q 'jsonl export (rc=1)' "$LOG" && grep -q 'invalid connection' "$LOG" \
     && ok "the failure and bd's reason are in the log" || bad "the failed export was not logged"
 grep -q 'WARNING: beads jsonl export did not run' "$T/out12" && ok "stdout WARNING for a failed export" || { bad "no stdout WARNING"; cat "$T/out12"; }
 at_origin && ok "main still converged to origin/main" || { bad "a failed export stopped the convergence"; cat "$T/out12"; }
-grep -q acme-upstream-12 "$REPO/.beads/issues.jsonl" && ok "upstream's export arrived" || bad "upstream's export is missing"
+grep -q int-up-12 "$REPO/.beads/interactions.jsonl" && ok "upstream's records arrived" || bad "upstream's records are missing"
 rm -rf "$REPO/scripts"
 
-# --- Dolt's history on the git remote (acme-w94uqb) --------------------------
+# --- a push GitHub refuses is seen -----------------------------
+# From 2026-11-22 GitHub declined every export commit (GH001: the issues file
+# was over 100 MB). The hook ran `git push` with its output thrown away, so for
+# eight days nothing was published and nothing said so.
+PUSH_MARKER="$HOME/.claude/logs/beads-git-push-failing-$(basename "$(dirname "$REPO")")"
+cat >"$GW/origin.git/hooks/pre-receive" <<'HOOK_EOF'
+#!/bin/sh
+[ -e "$(dirname "$0")/../refuse" ] || exit 0
+echo "error: File .beads/interactions.jsonl is 112.45 MB; this exceeds GitHub's file size limit of 100.00 MB" >&2
+echo "error: GH001: Large files detected. You may want to try Git Large File Storage - https://git-lfs.github.com." >&2
+exit 1
+HOOK_EOF
+chmod +x "$GW/origin.git/hooks/pre-receive"
+
+echo "refused push 1: a push the remote declines is logged with the remote's reason, and leaves the marker"
+: >"$GW/origin.git/refuse"
+echo '{"id":"int-local-13"}' >>"$REPO/.beads/interactions.jsonl"
+sh "$HOOK" "$REPO" >"$T/out13" 2>&1
+grep -q "git push of main FAILED in $REPO: .*exceeds GitHub's file size limit of 100.00 MB; GH001: Large files detected" "$LOG" \
+    && ok "the log line carries the file and GH001" || { bad "no reason in the log"; grep 'git push' "$LOG" | tail -2; }
+[ -f "$PUSH_MARKER" ] && ok "the marker exists" || bad "no marker at $PUSH_MARKER"
+first13=$(sed -n 1p "$PUSH_MARKER" 2>/dev/null)
+case "$first13" in ''|*[!0-9]*) bad "the marker's first line is not a time: '$first13'" ;; *) ok "the marker's first line is the time of the first failure" ;; esac
+sed -n 2p "$PUSH_MARKER" 2>/dev/null | grep -q 'GH001' && ok "its second line is the reason" || bad "no reason in the marker"
+at_origin && bad "the refused commit cannot be on origin" || ok "the commit is still local"
+
+echo "refused push 2: a second refusal keeps the first failure's time"
+printf '1000000000\nan older reason\n' >"$PUSH_MARKER"
+sh "$HOOK" "$REPO" >"$T/out14" 2>&1
+[ "$(sed -n 1p "$PUSH_MARKER")" = 1000000000 ] && ok "the first failure's time is kept" || bad "the time was reset to $(sed -n 1p "$PUSH_MARKER")"
+sed -n 2p "$PUSH_MARKER" | grep -q 'GH001' && ok "the reason is the latest one" || bad "the reason was not refreshed"
+
+echo "refused push 3: the next push that works publishes the commit and removes the marker"
+rm -f "$GW/origin.git/refuse"
+sh "$HOOK" "$REPO" >"$T/out15" 2>&1
+at_origin && ok "main == origin/main" || { bad "the commit was not pushed"; cat "$T/out15"; }
+git -C "$REPO" show origin/main:.beads/interactions.jsonl | grep -q int-local-13 && ok "origin has the record" || bad "the record is not on origin"
+[ -e "$PUSH_MARKER" ] && bad "the marker is still there" || ok "the marker is gone"
+
+echo "refused push 4: a lost publish race that the retry wins leaves no marker"
+echo '{"id":"int-local-16"}' >>"$REPO/.beads/interactions.jsonl"
+other 'echo "upstream note" >>notes.txt && g commit -qam "docs: a note landed through a PR"'
+sh "$HOOK" "$REPO" >"$T/out16" 2>&1
+at_origin && ok "main == origin/main after the rebase and the second push" || { bad "did not converge"; cat "$T/out16"; }
+[ -e "$PUSH_MARKER" ] && bad "a rejected first push that the retry won left a marker" || ok "no marker"
+
+# --- a checkout from before the export left git ------------------
+# Every machine reaches this once: its main still tracks the issues file and
+# holds export commits GitHub would not take, and origin/main no longer has the
+# file. The checkout has to end on origin/main with its interaction records.
+echo "legacy checkout: a checkout that still tracks the export converges onto a main that does not"
+LW="$T/legacy"
+mkdir -p "$LW"
+g init -q --bare "$LW/origin.git"
+g clone -q "$LW/origin.git" "$LW/other" 2>/dev/null
+(
+    cd "$LW/other" && g checkout -q -b main 2>/dev/null
+    mkdir -p .beads
+    echo '{"id":"acme-1"}' >.beads/issues.jsonl
+    echo '{"id":"int-seed"}' >.beads/interactions.jsonl
+    g add -A && g commit -qm seed && g push -q origin main
+)
+g clone -q "$LW/origin.git" "$LW/beads" 2>/dev/null
+LREPO=$(cd "$LW/beads" && pwd -P)
+(
+    cd "$LREPO"
+    # two export commits as the hook used to make them, never published
+    echo '{"id":"acme-2"}' >>.beads/issues.jsonl && echo '{"id":"int-legacy-1"}' >>.beads/interactions.jsonl
+    g commit -qam "chore: sync issue export"
+    echo '{"id":"acme-3"}' >>.beads/issues.jsonl && g commit -qam "chore: sync issue export"
+    # and the export rewritten once more, as the sync does before the commit
+    echo '{"id":"acme-4"}' >>.beads/issues.jsonl
+    echo '{"id":"int-legacy-2"}' >>.beads/interactions.jsonl
+)
+(
+    cd "$LW/other" && g rm -q --cached .beads/issues.jsonl && echo '/.beads/issues.jsonl' >.gitignore
+    echo '{"id":"int-up-17"}' >>.beads/interactions.jsonl
+    g add -A && g commit -qm "the issues export leaves git" && g push -q origin main
+)
+sh "$HOOK" "$LREPO" >"$T/out17" 2>&1
+[ "$(git -C "$LREPO" rev-parse HEAD)" = "$(git -C "$LREPO" rev-parse origin/main)" ] \
+    && ok "main converged to origin/main" || { bad "main did not converge"; cat "$T/out17"; tail -3 "$LOG"; }
+[ -z "$(git -C "$LREPO" ls-files .beads/issues.jsonl)" ] && ok "the export is no longer tracked" || bad "the export is still tracked"
+for r in int-legacy-1 int-legacy-2 int-up-17; do
+    grep -q "$r" "$LREPO/.beads/interactions.jsonl" && ok "$r is in the working tree" || bad "$r was lost"
+done
+sh "$HOOK" "$LREPO" >"$T/out17b" 2>&1
+git -C "$LREPO" show origin/main:.beads/interactions.jsonl | grep -q int-legacy-1 \
+    && git -C "$LREPO" show origin/main:.beads/interactions.jsonl | grep -q int-legacy-2 \
+    && ok "the next sync publishes this machine's records" || { bad "the records were not published"; cat "$T/out17b"; }
+git -C "$LREPO" cat-file -e origin/main:.beads/issues.jsonl 2>/dev/null && bad "the export came back to origin" || ok "the export stays off origin"
+[ -z "$(git -C "$LREPO" status --porcelain)" ] && ok "the checkout is clean" || { bad "the checkout is dirty"; git -C "$LREPO" status --porcelain; }
+
+# --- Dolt's history on the git remote --------------------------
 # What must hold: the settings land once, a server that has not read them is
 # restarted only when no remote work is running, and an old dolt is named. None
 # of it may stop the sync.
+echo "run 13: bd refuses the pull over an uncommitted config key -> the hook names the repair, not bd's"
+cp "$T/bin/bd" "$T/bin/bd.before-13"
+cat >"$T/bin/bd" <<'FAKE13'
+#!/bin/sh
+case "$1 $2" in
+  "dolt commit") echo "Committed."; exit 0 ;;
+  "dolt pull")
+      echo "Pulling from Dolt remote..."
+      echo 'Error: failed to commit pending changes before pull: refusing to auto-commit 1 dirty internal config key(s) before pull: status.custom; only user kv.* keys auto-commit before a pull (GH#2455) — commit or revert these explicitly with `bd dolt commit` first'
+      exit 1 ;;
+  "dolt push") echo "Pushed."; exit 0 ;;
+  *) exit 0 ;;
+esac
+FAKE13
+sh "$HOOK" "$T/ws/beads" --quick >"$T/out13" 2>&1
+grep -q 'STOPPED syncing the tracker: a bd config set left the config key(s) status.custom uncommitted' "$T/out13" \
+    && ok "the WARNING says syncing stopped and names the key" || { bad "dirty-config WARNING"; cat "$T/out13"; }
+grep -q 'bd dolt commit does NOT fix this' "$T/out13" && ok "it says the command bd names does not work" || bad "no word on bd dolt commit"
+grep -q 'A pull refuses an uncommitted config key' "$T/out13" && ok "it points at the repair in SETUP.md" || bad "no pointer to the repair"
+grep -q 'pull refused: uncommitted config key(s) status.custom' "$LOG" && ok "the log has the same line" || bad "log line missing"
+grep -q 'sync FAILED (quick)' "$LOG" && ok "the run is still marked FAILED" || bad "run not marked failed"
+[ -f "$HOME/.claude/logs/beads-tracker-stale-ws" ] && ok "and the stale marker is written" || bad "no stale marker"
+cp "$T/bin/bd.before-13" "$T/bin/bd"
+
 echo "git remote history:"
 HR="$T/hws/beads"
 mkdir -p "$HR/.beads/dolt/acme/.dolt" "$HR/scripts"

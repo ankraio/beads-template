@@ -9,7 +9,7 @@ This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full 
 ### Quick Reference
 
 ```bash
-bd ready              # Find available work
+bd-ready              # Find available work (bd ready, without loading the whole backlog)
 bd show <id>          # View issue details
 bd update <id> --claim  # Claim work
 bd close <id>         # Complete work
@@ -19,7 +19,7 @@ bd close <id>         # Complete work
 
 - Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
 - Run `bd prime` for detailed command reference and session close protocol
-- Use `bd remember` for persistent knowledge — do NOT use MEMORY.md files
+- Knowledge is split by audience. What the team needs (the tracker, incidents, shared rules) goes in a runbook in the repository it concerns, or in a `bd remember` note: both sync to everyone. One person's working preferences stay in the harness memory (`MEMORY.md`), which stays on one machine.
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 
@@ -48,7 +48,9 @@ bash -n scripts/bd-health scripts/bd-dup-check scripts/bd-sweep-merged \
         scripts/bd-setup-sync \
         scripts/bd-setup-report \
         scripts/test-bd-precreate-check                                  # syntax
-python3 -m py_compile scripts/bd-precreate-check \
+python3 -m py_compile scripts/bd-precreate-check scripts/bd_launchd.py \
+        scripts/bd_head.py scripts/bd-brief scripts/bd-correct \
+        scripts/bd-find scripts/bd-park scripts/bd-undefer-due scripts/bd-ready \
         scripts/beads-precreate-guard.py                                 # syntax
 sh -n templates/beads-sync.sh
 jq empty templates/workspace-settings.json                               # valid JSON
@@ -57,7 +59,15 @@ scripts/test-bd-precreate-check                                          # offli
 scripts/test-bd-sweep-merged                                             # offline tests
 scripts/test-bd-sweep-merged-e2e                                         # offline tests
 scripts/test-bd-health                                                   # offline tests
+scripts/test-bd-hygiene                                                  # offline tests (fake bd-health)
 scripts/test-bd-export-jsonl                                             # offline tests
+scripts/test-bd-brief                                                    # offline tests (fake bd)
+scripts/test-bd-correct                                                  # offline tests (fake bd)
+scripts/test-bd-undefer-due                                              # offline tests (fake bd)
+scripts/test-bd-park                                                     # offline tests (fake bd)
+scripts/test-bd-find                                                     # offline tests (fake bd)
+scripts/test-bd-ready                                                    # offline tests (fake bd over a scratch Dolt store)
+scripts/test-bd-launchd-env                                              # offline tests (fake launchctl; the launchd jobs' socket env)
 scripts/test-bd-setup-sync                                               # offline tests
 scripts/test-beads-sync                                                  # offline tests
 scripts/test-beads-sync-e2e                                              # offline tests (fake bd + dolt)
@@ -66,8 +76,13 @@ scripts/test-bd-recover-git-upload                                       # offli
 scripts/test-bd-dolt-remote-children                                     # offline tests
 scripts/test-checkout-staleness                                          # offline tests
 scripts/bd-health                                                        # live check
+scripts/bd-health --targets                                              # live, the backlog targets only
 scripts/bd-sweep-merged                                                  # dry run, closes nothing
 scripts/bd-reconcile-fork                                                # dry run, imports nothing
+scripts/bd-undefer-due                                                   # dry run, reopens nothing
+scripts/bd-park                                                          # dry run, parks nothing
+scripts/bd-find <words>                                                  # read only: search every bead
+scripts/bd-ready                                                         # read only: ready work
 scripts/bd-resolve-conflicts <repo>                                     # dry run, resolves nothing
 scripts/bd-setup-sync <repo>                                             # check only, installs nothing
 scripts/bd-setup-report <repo>                                           # report only, never writes
@@ -80,13 +95,61 @@ without `--apply` are dry runs).
 
 ## Architecture Overview
 
-- **`.beads/`** — the Dolt database (gitignored) plus the passive `issues.jsonl`
-  export that the sync hook keeps committed. The jsonl is never the source of
-  truth; it is regenerated from the database.
+- **`.beads/`** — the Dolt database (gitignored), the passive `issues.jsonl`
+  export (gitignored too: a local file the sync hook rewrites once per full
+  sync), and `interactions.jsonl`, which bd appends to and the hook commits.
+  The jsonl is never the source of truth; it is regenerated from the
+  database. It left git because it is a full export, and GitHub refuses a
+  file over 100 MB: in the tracker this grew in, every push of an export
+  commit was declined (GH001) on every machine for eight days, the hook ran
+  that push with its output thrown away, so no interaction record was
+  published and nothing said so, and the commits that could not be pushed
+  refilled `.git` with 100 MB loose blobs. The hook now logs why a push
+  failed and leaves a marker, and `bd-health` reports one that has stood for
+  a day.
 - **`scripts/`** — report-only health and duplicate checks, plus the two scripts
   that mutate: the merged-PR sweep (closes beads, never opens or edits) and the
   fork reconcile (imports beads the local store is missing, never rewrites one
-  it has). Both are dry-run by default and need `--apply`.
+  it has). Both are dry-run by default and need `--apply`. Two more are for
+  whoever is reading or working a bead, and `bd-setup-sync` links both next to
+  `bd` on every machine: `bd-brief <id>` prints a bead newest state first and
+  never writes, and `bd-correct <id> "<what we know now>"` puts a dated
+  `Now known` line at the top of a description (the original stays below it,
+  byte for byte, read back after the write and saved to a file before it),
+  and then names the beads whose fixes took their cause from the corrected
+  one: a PR body's `Relied-on: <id>, <id>` line, which `bd-sweep-merged`
+  copies onto the bead it closes and which never counts as a delivery
+  citation.
+  The rule they serve is in `templates/PRIME.md`; the reasons and the numbers
+  are in the header of `scripts/bd_head.py`, which both import. A third
+  mutating script, `bd-undefer-due`, reopens a deferred bead once its date has
+  passed (bd itself never reads the date again); it is a dry run without
+  `--apply` and SETUP.md has its section. A fourth, `bd-park`, moves an open
+  P2 to P4 bead nobody took for 45 days to the custom status `parked` (frozen:
+  out of `bd ready`, `bd list` and the open counts, still found by
+  `bd search`), and brings one back when someone acts on it. What automation
+  writes is not activity: a verify stamp and the verdict comments are the
+  tracker checking a bead, not someone taking it, and counting them would keep
+  every bead a scheduled check calls valid open for ever. It also holds the
+  gate at filing: a bead filed from 2026-12-01 that nobody took is parked 7
+  days after filing, unless it is a child of something being worked. A week
+  and not zero, because nine in ten beads that ever close do so within about
+  a week of filing, and whoever takes one finds it among the open beads; the
+  pre-create guard says the rule beside the `bd create`. And it runs the
+  priority clock: an open P0 or P1 with no owner, no pull request and no
+  activity for 14 days is re-rated to P2, because P0 and P1 are exempt from
+  parking and most such beads had nobody on them. An
+  incident, a security finding or a HUMAN action is never lowered by the
+  clock; it keeps its priority and gets a comment saying a person decides.
+  Its rule is in the script header and `scripts/test-bd-park` pins it;
+  SETUP.md has its section. And `bd-find <words>`, read only, answers "what
+  does the tracker already know about this?" before a cause is relied on or a
+  finding filed: every word anywhere in any bead, closed and parked included,
+  comments too. It searches a local cache refreshed with what changed since
+  its last run, because a LIKE scan over the text columns runs into bd's 10 s
+  read timeout, and reads the beads it shows again live.
+  `scripts/test-bd-find` pins it, with `scripts/testdata/fake-bd-find` as bd;
+  SETUP.md has its section.
 - **`templates/`** — files copied out to where they work (workspace-root
   `CLAUDE.md`, `.claude/settings.json`, `.beads/PRIME.md`), plus the sync hook,
   which the settings reference in place. They are versioned here. **Edit team rules here**, not only in
@@ -142,8 +205,15 @@ recurring design rules they encode:
   bead the PR is only *about* does not deliver it.
 - **Set `in_review` when the PR opens**: `bd update <id> --status=in_review`.
   `in_progress` means someone is actively working right now. The status lives
-  in DB-backed config and syncs with the tracker; if `bd statuses` doesn't
-  list it after a pull, run `bd config set status.custom "in_review:wip"` once.
+  in DB-backed config and syncs with the tracker, so a machine that does not
+  list it yet gets it with the next pull. Adding a status to the tracker is
+  SETUP.md "Adding a custom status", never a bare `bd config set`: the
+  setting is one list, so a command that names only one status deletes the
+  others, and bd does not commit a `bd config set`, then refuses to pull
+  over the uncommitted key, so the machine keeps pushing and stops receiving
+  (`bd dolt commit` does not clear it on bd 1.1.0). The sync hook names that
+  refusal and the repair (`pull_refused_dirty_config`), and `bd-park` refuses
+  to write on a tracker without `parked` rather than set the list itself.
 - **Run the matching test suite after touching any script.** Each judgement
   function is pinned offline: source the script with `BD_SWEEP_MERGED_LIB=1`,
   `BD_HEALTH_LIB=1` or `BD_SETUP_SYNC_LIB=1`, or `templates/beads-sync.sh` with

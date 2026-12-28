@@ -4,8 +4,14 @@
 # What it runs:
 #   1. scripts/bd-dup-check      likely-duplicate pairs (bd find-duplicates,
 #                                filtered through dup-check-known-distinct.txt)
-#   2. bd stale                  beads with no activity for BD_HYGIENE_STALE_DAYS
-#   3. age of the oldest in_progress and in_review beads
+#   2. the tracker's targets     bd-health --targets, once a day: the backlog
+#                                sizes against their limits, each logged with
+#                                the value a week ago
+#
+# Until 2026-12 it also reported `bd stale` (a count bd caps at its default
+# limit of 50) and the oldest in_progress and in_review bead. Those lines
+# changed most hours, so the report said the same thing again and again in new
+# words. They are targets now, measured with a limit and the value a week ago.
 #
 # Why it exists: bd find-duplicates is quadratic in open beads. At 1,105 open
 # beads it took 66-72 s, and until 2026-09-01 it ran at EVERY SessionStart on
@@ -16,7 +22,7 @@
 # (scripts/beads-precreate-guard.py, sub-second); detection belongs here, once
 # an hour, in one place, with findings routed to someone who decides.
 #
-# Findings go to ~/.claude/logs/beads-hygiene.log.
+# Findings and the daily targets go to ~/.claude/logs/beads-hygiene.log.
 #
 # Usage:
 #   bd-hygiene                      run once, print the report
@@ -24,9 +30,10 @@
 #   bd-hygiene --install-launchd    schedule hourly via launchd (macOS)
 #   bd-hygiene --uninstall-launchd
 #
-# Env: BD_HYGIENE_STALE_DAYS (default 30), BD_HYGIENE_INREVIEW_DAYS (default 14),
-#      BEADS_HYGIENE_LOG (default ~/.claude/logs/beads-hygiene.log).
-# Exit: 0 clean, 3 findings, 1 environment error. Never mutates the tracker.
+# Env: BEADS_HYGIENE_LOG (default ~/.claude/logs/beads-hygiene.log).
+# Exit: 0 clean, 3 findings, 1 environment error. Never mutates the tracker. A
+# missed target is not a finding: it is logged, and the exit code says nothing
+# about it.
 
 set -uo pipefail
 
@@ -35,12 +42,39 @@ REPO=$(cd "$SCRIPT_DIR/.." && pwd)
 WS=$(dirname "$REPO")
 WS_NAME=$(basename "$WS")
 LOG="${BEADS_HYGIENE_LOG:-$HOME/.claude/logs/beads-hygiene.log}"
-STALE_DAYS="${BD_HYGIENE_STALE_DAYS:-30}"
-INREVIEW_DAYS="${BD_HYGIENE_INREVIEW_DAYS:-14}"
+STATE="$HOME/.claude/beads-hygiene-state-$WS_NAME"
 LABEL="io.beads.hygiene.$WS_NAME"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 QUIET=0
 ACTION=run
+
+# The tracker's targets (bd-health --targets), measured once a day and logged.
+# Hourly they would say the same thing 24 times a day; at session start they
+# taught agents to scroll past the faults beside them.
+HEALTH="${BD_HYGIENE_HEALTH:-$SCRIPT_DIR/bd-health}"
+TARGETS_STATE="${BD_HYGIENE_TARGETS_STATE:-$STATE-targets}"
+
+# targets_daily <day>: measure once per day and log every value, met or not.
+# TARGETS_STATE holds the day last measured. A measurement that failed leaves
+# the day, so the next hour tries again.
+targets_daily() {
+    local day=$1 last_day tj count
+    last_day=$(sed -n 1p "$TARGETS_STATE" 2>/dev/null)
+    [ "$last_day" = "$day" ] && return 0
+    tj=$("$HEALTH" --targets --json 2>/dev/null) || return 0
+    count=$(printf '%s' "$tj" | jq -r '.count // empty' 2>/dev/null)
+    case "$count" in ''|0|*[!0-9]*) return 0 ;; esac
+    printf '[%s] targets: %s missed of %s: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$(printf '%s' "$tj" | jq -r '.missed')" "$count" \
+        "$(printf '%s' "$tj" | jq -r '[.targets[] | "\(.name) \(.value)/\(.max)\(if .week_ago == null then "" else " (a week ago \(.week_ago))" end)\(if .met then "" else " missed" end)"] | join(", ")')" >>"$LOG"
+    printf '%s\n' "$day" >"$TARGETS_STATE"
+}
+
+# Sourced with BD_HYGIENE_LIB=1 the script stops here, so scripts/test-bd-hygiene
+# can drive targets_daily with a fake bd-health.
+if [ "${BD_HYGIENE_LIB:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 for arg in "$@"; do
     case "$arg" in
@@ -53,6 +87,14 @@ for arg in "$@"; do
 done
 
 if [ "$ACTION" = install ]; then
+    # The job exports the workspace's BEADS_DOLT_* settings before bd runs, so
+    # on a host with the supervised dolt server bd uses its socket and never
+    # starts a server of its own. The line is the one scripts/bd_launchd.py
+    # renders for jobs installed from Python; scripts/test-bd-launchd-env holds
+    # them byte-identical. The double quotes inside the jq program stay plain:
+    # in this heredoc \" stays \", jq refuses the backslash, 2>/dev/null hides
+    # it, and nothing is exported. Copies of this script from before 2026-12
+    # did exactly that: reinstall their job (bd-dolt-server status names it).
     mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
     cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
@@ -61,7 +103,7 @@ if [ "$ACTION" = install ]; then
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key><array>
     <string>/bin/sh</string><string>-c</string>
-    <string>export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; export BEADS_DIR='$REPO/.beads'; eval "\$(jq -r '.env // {} | to_entries[] | select(.key|startswith(\"BEADS_DOLT_\")) | \"export \\(.key)=\\(.value|@sh)\"' '$WS/.claude/settings.local.json' 2>/dev/null)"; exec '$SCRIPT_DIR/bd-hygiene' --quiet</string>
+    <string>export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; export BEADS_DIR='$REPO/.beads'; eval "\$(jq -r '.env // {} | to_entries[] | select(.key|startswith("BEADS_DOLT_")) | "export \\(.key)=\\(.value|@sh)"' '$WS/.claude/settings.local.json' 2>/dev/null)"; exec '$SCRIPT_DIR/bd-hygiene' --quiet</string>
   </array>
   <key>StartInterval</key><integer>3600</integer>
   <key>RunAtLoad</key><true/>
@@ -91,26 +133,8 @@ add() { findings="$findings$1"$'\n'; }
 dup_out=$("$SCRIPT_DIR/bd-dup-check" --quiet 2>/dev/null)
 [ -n "$dup_out" ] && add "duplicates: $(printf '%s' "$dup_out" | head -1)"
 
-# 2. stale beads (open or in_progress with no activity)
-stale=$(bd stale --days "$STALE_DAYS" --json 2>/dev/null | jq -r 'if type=="array" then length else 0 end' 2>/dev/null)
-[ "${stale:-0}" -gt 0 ] 2>/dev/null && add "stale: $stale bead(s) with no activity for ${STALE_DAYS}d (bd stale --days $STALE_DAYS)"
-
-# 3. oldest in_progress / in_review — the two states that should be short
-now=$(date +%s)
-oldest() {
-    bd list --status="$1" --json 2>/dev/null |
-        jq -r --argjson now "$now" 'map(select(.updated_at != null)) | sort_by(.updated_at) | .[0] // empty |
-            "\(.id)\t\((($now - (.updated_at | sub("\\.[0-9]+";"") | fromdate)) / 86400) | floor)"' 2>/dev/null
-}
-ip=$(oldest in_progress); ir=$(oldest in_review)
-if [ -n "$ip" ]; then
-    id=${ip%%	*}; days=${ip##*	}
-    [ "${days:-0}" -gt "$STALE_DAYS" ] 2>/dev/null && add "in_progress: $id untouched for ${days}d (in_progress means active right now; move it to in_review or open)"
-fi
-if [ -n "$ir" ]; then
-    id=${ir%%	*}; days=${ir##*	}
-    [ "${days:-0}" -gt "$INREVIEW_DAYS" ] 2>/dev/null && add "in_review: $id untouched for ${days}d (its PR may not cite the bead, or it never merged)"
-fi
+# 2. the targets, once a day (logged, never a finding)
+targets_daily "$(date -u +%Y-%m-%d)"
 
 stamp=$(date '+%Y-%m-%d %H:%M:%S')
 if [ -z "$findings" ]; then

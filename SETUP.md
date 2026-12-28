@@ -2,7 +2,7 @@
 
 How to get a shared team issue tracker running on your machine, from zero to `bd ready` — and how to wire your agents so they work the same way everyone else's do.
 
-Beads (`bd`) is the issue tracker. Issues live in a local Dolt database, not a web UI. The database syncs to `refs/dolt/data` on a GitHub repo, so everyone works against the same set of issues. `.beads/issues.jsonl` in that repo is a passive export for reading on GitHub, it is not the source of truth.
+Beads (`bd`) is the issue tracker. Issues live in a local Dolt database, not a web UI. The database syncs to `refs/dolt/data` on a GitHub repo, so everyone works against the same set of issues. `.beads/issues.jsonl` is a passive export on each machine: it is not the source of truth, and it is not committed (a full export outgrows GitHub's 100 MB file limit; see "The sync hook cannot push the checkout").
 
 Issue ids look like `acme-4f2k`, where the prefix is whatever you name your tracker. `bd status` prints the current counts.
 
@@ -114,7 +114,9 @@ The very first person to set this up creates the database and pushes it:
 ```sh
 cd "$WS/beads"
 bd init --prefix acme          # your tracker's id prefix
-bd config set status.custom "in_review:wip"
+bd config set status.custom "in_review:wip,parked:frozen"
+bd sql "CALL DOLT_ADD('config')"                       # bd does not commit a config set:
+bd sql "CALL DOLT_COMMIT('-m', 'config: custom statuses')"   # see "Adding a custom status"
 cp templates/PRIME.md .beads/PRIME.md   # the rules `bd prime` injects; edit them to fit
 bd dolt push
 ```
@@ -125,10 +127,10 @@ Then add these two blocks to `.beads/config.yaml` and commit it along with `.bea
 export:
     auto: false     # scripts/bd-export-jsonl writes the export once per sync instead
 backup:
-    enabled: false  # the Dolt remote and the jsonl are the recovery paths
+    enabled: false  # the Dolt remote and every machine's own copy are the recovery paths
 ```
 
-`in_review` is DB-backed config that everyone else inherits with their bootstrap. This setup relies on it heavily — it is the status a bead sits in between "PR opened" and "PR merged". Everyone else skips this step and goes to step 5.
+`in_review` and `parked` are DB-backed config that everyone else inherits with their bootstrap. This setup relies on it heavily — it is the status a bead sits in between "PR opened" and "PR merged". Everyone else skips this step and goes to step 5.
 
 ---
 
@@ -166,18 +168,35 @@ Do **not** use `bd init --force`, which is destructive. (Some `bd` help output s
 ```sh
 bd status     # issue counts (bd stats is an alias)
 bd ready      # available work
-bd statuses   # must list a custom status: in_review
+bd statuses   # must list the custom statuses: in_review, parked
 ```
 
 If `bd status` shows an empty database on a tracker that is not new, the bootstrap did not reach the remote. Check `ssh -T git@github.com` and that `git ls-remote origin | grep dolt` on the beads repo shows `refs/dolt/data`.
 
-If `bd statuses` does not list `in_review`, add it once:
+If `bd statuses` does not list `in_review` and `parked`, they have not reached this machine yet. Both are DB-backed config and arrive with the bootstrap, or with the next pull: wait for one sync before doing anything else. We rely on `in_review` heavily: it is the status a bead sits in between "PR opened" and "PR merged". `parked` is where `bd-park` puts the beads nobody took. Only a tracker that has never had a status needs it added, and that is the next section, not one command.
+
+### Adding a custom status
+
+Do this on ONE machine, once per status. Every other machine gets it through the sync.
 
 ```sh
-bd config set status.custom "in_review:wip"
+bd config get status.custom                                    # the list as it is now
+bd config set status.custom "in_review:wip,parked:frozen"      # the WHOLE list: what is there, then the new entry
+bd sql "select * from dolt_diff('HEAD','WORKING','config')"    # one row: status.custom, the old list to the new one
+bd sql "CALL DOLT_ADD('config')"
+bd sql "CALL DOLT_COMMIT('-m', 'config: add the custom status <name>', '--author', '<committer> <email>')"
+bd sql "select * from dolt_status"                             # no row for config
 ```
 
-`in_review` is DB-backed config and normally arrives with the bootstrap. We rely on it heavily — it is the status a bead sits in between "PR opened" and "PR merged".
+For `--author`, use what the tracker's other commits carry: `bd sql "select committer, email from dolt_log limit 1"`.
+
+Three things go wrong here, and the second one did on 2026-11-30 in the tracker this setup grew in:
+
+- **The setting is one list.** A `bd config set` that names only the new status deletes the others, and every bead in a deleted status then fails validation.
+- **`bd config set` does not commit what it writes.** bd's own commits leave the `config` table out (upstream GH#2455, so that a stale `issue_prefix` is never swept into an unrelated commit), and bd refuses to pull while an internal config key is uncommitted. Without the `DOLT_ADD` and `DOLT_COMMIT` lines the machine keeps pushing and stops receiving. Nothing says so until the next pull: the status was added at 16:28Z, and the first pull after it, at 16:48Z, was refused.
+- **`bd dolt commit` is not a substitute on bd 1.1.0.** It prints `Committed.` and leaves `config` uncommitted. The sync hook runs it before every pull and the refusal stayed.
+
+No script here adds a status. `bd-park --apply` refuses on a tracker without `parked` (exit 5) and prints the list to set.
 
 ### Dolt engine: run the sql-server, not embedded
 
@@ -284,10 +303,10 @@ Use absolute paths in that file: hook commands are not shell-expanded, so `~` an
 
 What each hook does:
 
-- `bd prime --hook-json` loads the tracker rules into the session. The output is `.beads/PRIME.md` (about 2 KB), not bd's default; the default was 111 KB per session start, 106 KB of it stored memories, at roughly 290 session starts a day. Memories are retrieved on demand with `bd memories <keyword>`.
-- `bd-health --quiet` reports tracker automation that has quietly died. Silent when clean, findings also in `~/.claude/logs/beads-health.log`.
+- `bd prime --hook-json` loads the tracker rules into the session. The output is `.beads/PRIME.md` (about 6 KB), not bd's default; the default was 111 KB per session start, 106 KB of it stored memories, at roughly 290 session starts a day. Memories are retrieved on demand with `bd memories <keyword>`.
+- `bd-health --quiet` reports tracker automation that has quietly died. Silent when clean, findings also in `~/.claude/logs/beads-health.log`. It reports faults only; the backlog sizes are targets, measured daily by `bd-hygiene` (see "Targets, not findings" below).
 - `checkout-staleness --quiet` names every shared checkout in the workspace that is more than 100 commits behind its origin default branch. Work happens in worktrees, so the shared trees rot in place and anything that reads them (a review, an indexer, a daemon started from the checkout) gets old code and reports it as current; on 2026-09-05 they were 44 to 719 commits behind and a cross-repo review published two claims origin had already made false. Local refs only, no network. Silent when clean; `--max N` and `CHECKOUT_STALENESS_MAX` move the threshold.
-- `beads-sync.sh` (SessionStart, async) does `bd dolt commit`, `bd dolt pull`, the merged-PR sweep, `bd dolt push`, and commits the jsonl export. A clean run appends a `sync OK` line to `~/.claude/logs/beads-sync.log` and a failed run a `sync FAILED` line; `bd-health` counts the second and reads the first for "when did this last work?".
+- `beads-sync.sh` (SessionStart, async) does `bd dolt commit`, `bd dolt pull`, the merged-PR sweep, `bd dolt push`, rewrites the local jsonl export, and commits and pushes this machine's interaction records. A clean run appends a `sync OK` line to `~/.claude/logs/beads-sync.log` and a failed run a `sync FAILED` line; `bd-health` counts the second and reads the first for "when did this last work?".
 - `beads-sync.sh --quick` (SessionEnd) does commit, pull, resolve and push only. Claude Code caps SessionEnd hooks at 60 seconds no matter what `timeout` says, and a full run takes minutes, so the full run only ever completes from the async SessionStart hook.
 
 The duplicate scan is **not** a session hook any more. `bd find-duplicates` is quadratic in open beads (66 to 72 seconds at 1,100 open beads, against a 30-second hook timeout) and ran at every session start on every machine. It now runs once an hour from one host: `scripts/bd-hygiene --install-launchd` (see "Hourly hygiene" below). Prevention at create time stays in the pre-create guard.
@@ -370,8 +389,8 @@ The **setup version** is derived from the content of `templates/`, not declared 
 ## Daily workflow
 
 ```sh
-bd ready                      # find available work
-bd show <id>                  # read the issue
+bd-ready                      # find available work
+bd-brief <id>                 # read the issue, newest state first
 bd update <id> --claim        # claim it
 bd find-duplicates            # right after claiming, see below
 # ... do the work in a worktree, open a PR citing the bead id ...
@@ -400,11 +419,32 @@ Then set `in_review`. Reserve `in_progress` for "someone is actively working on 
 
 A PR state GitHub will not answer is reported as `DEGRADED`, never as "not merged": the lookup falls back from GraphQL to the REST API, retries once, and if it still cannot tell, the bead is left open, the run exits 3, and the nightly job fails so the night is not recorded as clean.
 
+The same holds for the one thing the sweep asks bd before a close: whether the bead has children still open. It asks with one small listing per bead (`bd list --parent <id>`), asks a second time two seconds later if that fails, and only then leaves the bead open as `DEGRADED — would close, but its children could not be listed`. A sweep log full of that line means bd is not answering on that machine, not that GitHub is down.
+
+Not every open child holds its parent. A child filed before the parent's last delivering pull request merged was part of what the parent set out to do, so the parent stays in review: `PRs merged (...) but children still open`. A child filed at or after that merge is a follow-up found later; the parent closes over it, and the `CLOSED` line names it (`follow-ups filed after it merged stay open: ...`). A child with no readable creation time, or a pull request with no merge time, holds the parent: the answer that cannot close unfinished work.
+
+An epic is the exception. bd refuses to close an epic while any child is not closed, deferred and parked ones included, and the sweep does not pass `--force`: whether an epic is finished is its owner's call. The sweep reports it (`it is an epic with N open child issue(s) ... close it by hand with --force if its own scope is done`) and leaves it open; that is an answer, not a `DEGRADED` lookup, so it does not fail the nightly.
+
+### Name the beads the fix took a cause from
+
+A bead's title and description say what its author believed that day, and a fix that builds on another bead's cause inherits that belief. So when the fix builds on a cause, a mechanism or a statement about what exists that came from another bead, the PR body says which, next to the `Bead:` line:
+
+```
+Bead: acme-fix1
+Relied-on: acme-lead1, acme-lead2
+```
+
+The line is a record and never a delivery citation: only `Bead:`/`Beads:` lines, the title and the branch can close a bead. When `bd-sweep-merged` closes the bead it copies the line onto it as a comment whose first line is `Relied-on: <id>, <id>`, so the beads a fix was built on can be found again when one of them turns out wrong. Every record on the tracker:
+
+```sh
+bd sql "select issue_id, text from comments where text like 'Relied-on:%'"
+```
+
 ### Avoid twin beads
 
 Two sessions filing the same follow-up produces two beads, then two agents race on one change. It happens.
 
-- **Before `bd create`** for follow-up work, search first (`bd list` plus grep, or `bd search`). Update the existing bead instead of filing a twin.
+- **Before `bd create`** for follow-up work, search first with `bd-find <words>` (every status, descriptions and comments too; see "What the tracker already knows"). Update the existing bead instead of filing a twin.
 - **After `bd update <id> --claim`**, run `bd find-duplicates`. If your bead is paired with an `in_progress` twin, stop. Compare with `bd show <a> <b>`, then either yield (close yours as the duplicate) or take over the twin. Never both in parallel.
 - Fold true duplicates with `bd duplicate <dup> --of <keeper>`.
 - If a reported pair is **not** a duplicate, record that in `scripts/dup-check-known-distinct.txt` — one line per pair, with a reason. Otherwise it is reported again at every SessionStart, and a check that is mostly noise is one people learn to scroll past. Record it **through a PR from a worktree**, like any other change here, never as a commit on the shared `beads/` checkout's `main`: three such commits on 2026-09-04 stopped that machine's checkout from converging for 25 days (see "Sync hook will not converge" under Troubleshooting).
@@ -433,7 +473,89 @@ cd "$WS/beads" && scripts/bd-hygiene                    # run once, print the re
 scripts/bd-hygiene --install-launchd                    # schedule hourly on THIS machine
 ```
 
-It runs `bd-dup-check` (likely duplicates, filtered through `scripts/dup-check-known-distinct.txt`), `bd stale`, and the age of the oldest `in_progress` and `in_review` beads, logs to `~/.claude/logs/beads-hygiene.log`. Install it on one machine only: the one that is always on.
+It runs `bd-dup-check` (likely duplicates, filtered through `scripts/dup-check-known-distinct.txt`) every hour and the tracker's targets (`bd-health --targets`, see "Targets, not findings") once a day, and logs both to `~/.claude/logs/beads-hygiene.log`. Install it on one machine only: the one that is always on.
+
+Earlier copies also reported `bd stale` and the oldest `in_progress` and `in_review` bead every hour. `bd stale` stops counting at its default limit of 50, and the oldest bead changes whenever the sweep closes one, so the report changed most hours while saying the same thing. Those are targets now, measured once a day.
+
+## Reading a bead, and correcting its top (bd-brief, bd-correct)
+
+A bead is written once and then appended to. `bd show` prints it in that order: the title and description as filed, then every comment oldest first, so the newest reading of the problem is the last thing printed, and a read cut with `head` keeps the oldest part. A review of one tracker on 2026-11-30 found 59 of 60 beads whose comments took the original claim back still showing the claim they were filed with.
+
+```sh
+bd-brief <id>                                 # state, title, corrections, newest comments, then the description
+bd-brief <id> --full                          # nothing trimmed, every comment, newest first
+bd-correct <id> "<what we know now>" --title "<new title>"   # fix the top, keep the original below it
+bd-correct <id> --holds "<why the top still stands>"          # a correction-like comment was read, the top holds
+bd-correct --queue                            # beads whose log has outrun their top, from the local export
+```
+
+`bd-brief` prints, in order: one line of state, the title, the `Now known` lines at the top of the description, a CHECK line when later comments read like a correction and the top was not updated after them, the last `verify <date>` verdict, the close reason and the notes, the newest comments newest first, and then the description as filed. It never writes.
+
+`bd-correct` does the three writes a correction needs as one move: a dated `Now known (<date>): ...` line at the top of the description (the original stays below it, byte for byte, and the write is read back and compared), the new title when `--title` is given, and a comment that starts `CORRECTION <date>:` and records the old title. After a correction it names the beads whose fixes took their cause from this one (the `Relied-on:` records above), so each can be checked again. Both share `scripts/bd_head.py`, so they agree about what a corrected bead looks like. `scripts/test-bd-brief` and `scripts/test-bd-correct` pin them, with `scripts/testdata/fake-bd-head` as bd.
+
+`scripts/bd-setup-sync` links `bd-brief`, `bd-correct`, `bd-park`, `bd-find` and `bd-ready` into the directory `bd` lives in, so they resolve from inside the code repos and their worktrees. It only creates links, never replaces a file that is not its own, and `BD_SETUP_TOOLS_BIN` names another directory (empty switches it off).
+
+## Deferred beads come back on their date (one host)
+
+`bd defer <id> --until <date>` sets the status to `deferred` and stores the date, and nothing in bd reads the date again: `bd ready` leaves every deferred bead out, whatever its date. In the tracker this setup grew in, half of the deferred beads turned out to have a date in the past, urgent ones among them. `scripts/bd-undefer-due` is what brings them back:
+
+```sh
+cd "$WS/beads" && scripts/bd-undefer-due                # what is due now; writes nothing
+scripts/bd-undefer-due --apply                          # bring them back
+scripts/bd-undefer-due --install-launchd                # hourly --apply on THIS machine
+```
+
+For each deferred bead whose date has passed it reads the bead again, runs `bd undefer`, and leaves one comment that starts `back from deferral <date>:` and names the date the bead waited for. The comment is the only record of that date, because `bd undefer` clears it. The run counts and names the P0 and P1 beads it brought back. A bead that was closed or deferred again after the list was read is skipped, a bead whose date is ahead is never touched, and deferred beads with no date are printed because they never come back. Runs are logged to `~/.claude/logs/beads-undefer.log`. Install it on one machine only: two would each comment on the same bead. `scripts/test-bd-undefer-due` pins it offline.
+
+## Beads nobody took are parked (one host)
+
+Open is meant to say someone took a bead, or will within weeks. In the tracker this setup grew in it did not: many more beads were filed each week than anyone took, and half of the open ones had not been touched for a month. `bd ready` could not tell work from findings nobody acted on, and the health counts called them debt at every session start. `scripts/bd-park` moves them to the custom status `parked`, which is in bd's frozen category: out of `bd ready`, `bd list` and the open counts, still found by `bd search` and `bd show`. Parked means not taken. It does not mean wrong, and nobody checks a bead before it is parked.
+
+```sh
+cd "$WS/beads" && scripts/bd-park                       # what would move; writes nothing
+scripts/bd-park --apply                                 # park at most 500, bring back whatever is due
+scripts/bd-park --apply --limit 3000                    # a first run, or a backlog
+scripts/bd-park --take <id>                             # put one parked bead back to open and claim it
+scripts/bd-park --install-launchd                       # daily --apply at 05:10 on THIS machine
+```
+
+It parks an open bead when all of this holds: P2 to P4, no owner, no pull request named in its description, notes or comments, no `needs-human` label, not an epic or a decision, not blocked by a bead that is still live, and no activity for 45 days (`--days`, `BD_PARK_DAYS`). Activity is a field change or a comment. Two kinds do not count, because they are the tracker checking a bead and not someone taking it: a `verified` metadata stamp (left by a scheduled check that re-reads old beads, where a team runs one), and the comments automation writes (`verify <date>` verdicts, `back from deferral`, and this script's own). Without that exception a check that reads a bead again every few weeks would keep every bead it calls valid open for ever.
+
+**The gate at filing.** The 45-day window stops the backlog growing without bound, but for those 45 days open still mixes work with findings nobody took. So a bead filed on or after 2026-12-01 has a shorter one: it is parked 7 days after filing (`BD_PARK_GATE_DAYS`) unless it has an owner, is P0 or P1, or is a child of something being worked, which means its parent is in progress, in review or has an owner, or another child of that parent is in progress or in review. The other exemptions above hold for it too. The week is deliberate: nine in ten beads that ever close do so within about a week of filing, and whoever takes one finds it among the open beads. Parking a finding on the day it is filed would end that, or make people pick from the parked pool, which puts the beads nobody took for months back in front of them. About 50 beads a day were filed and not taken in November, so about 350 stay open where the 45-day window alone keeps about 2,250. A bead that came back from parked is left to the 45-day window, and so is one the priority clock below re-rated from P1 to P2. So is a bead filed before the start date (`BD_PARK_GATE_FROM`; `off` switches the gate off), so that switching the gate on moves nothing at once: on 2026-11-30 a start date of 2026-11-01 would have parked 1,278 beads in one run. `beads-precreate-guard.py` says the rule beside every `bd create` that files a bead with no owner, and never blocks on it.
+
+While it writes, `--apply` holds the sync hook's lock (`~/.claude/locks/beads-sync-<workspace>.lock`), so a sync that starts meanwhile stands down as it does for another sync and the next one pulls. Dolt does not merge a pull while a write is uncommitted, and every bd write is that for a moment: a first live run that moved beads for 23 minutes made two pulls fail with `cannot merge with uncommitted changes`, and the hook's cannot-sync marker stood for 24 minutes with nothing wrong. When a sync holds the lock the run waits for it, up to 30 minutes (`BD_PARK_LOCK_WAIT`, in seconds), and then refuses with exit 5. It never takes the lock from an owner that is alive. Any other script that writes to the tracker for minutes needs the same.
+
+A parked bead comes back to open on the next run when, after it was parked, someone commented on it, gave it an owner, labelled it `needs-human` or rated it P0 or P1. Each bead it moves gets one comment that starts `parked <date>:` or `back from parked <date>:` and says why and how to undo it. It reads every bead again just before writing to it, so one that was claimed or commented on while the run was going is skipped, and it never closes a bead or edits anything but its status and its priority.
+
+**The priority clock.** P0 and P1 are exempt from parking because they say "this is urgent", and when most of the beads that say so have no owner and no pull request, a reader of `bd ready` cannot find the urgent work among the urgent-sounding findings nobody took. So the same run re-rates to P2 an open P0 or P1 bead that has none of the exemptions above (owner, pull request, `needs-human`, epic or decision, waiting on a live bead, child of something being worked) and had no activity for 14 days (`--clock-days`, `BD_PARK_CLOCK_DAYS`; `off` switches it off). The bead gets a comment that starts `re-rated <date>:` and names the command that puts it back (`bd update <id> --priority 1 --claim`). Once it is P2, the 45-day window applies like to any other bead, and the re-rate counts as activity, so a bead taken down from P1 gets one whole window at P2 before it is parked.
+
+Three kinds are not re-rated, because their priority is a person's call: an incident (label `incident`), a security finding (`security`), and a human action (a title that starts with HUMAN, or the label `human` or `human-action`). The run keeps their priority, lists them in its output and its log (`person decides: ...`), and comments on each one that starts `priority clock <date>:` and says a person decides; the comment keeps the bead off the next runs' list for 14 days. Security findings and human actions rarely carry the `incident` label, which is why the rule is wider than incidents.
+
+Run it from one machine only, the one that runs the other hygiene jobs. It refuses `--apply` (exit 5) while the sync hook's `beads-tracker-stale-<workspace>` marker exists, and when no open bead changed for three days (`BD_PARK_FRESH_DAYS`): a copy of the tracker that old has missed claims made on other machines, and parking from it would hide beads someone took. The log is `~/.claude/logs/beads-park.log`. `bd-precreate-check` reads parked beads too, so a finding that was parked is still offered before it is filed a second time. To undo a whole run, the log lists the ids: `bd update <id> --status open` for each. `scripts/test-bd-park` pins it offline.
+
+## What the tracker already knows (bd-find)
+
+Before you rely on a cause, or file a finding, ask what the tracker already holds about it. `bd search` finds little of it: it matches the title and the id, reads several words as one phrase, and leaves closed beads out unless asked. A bead that found the same thing in other words, a finding that lives in a description or a comment, and every closed bead with its reason stay out of sight, so a wrong cause gets learned again, and a bead with a correction is read without it.
+
+```sh
+bd-find fsck false positive                  # every word, anywhere in the bead, any status
+bd-find acme-4f2k                            # the bead, and every bead that names it
+bd-find kubelet csr --status active          # leave closed beads out; or open, parked, closed...
+bd-find zebra --limit 30 --json              # more results, or JSON for a script
+bd-find zebra --refresh                      # read the whole tracker again first
+```
+
+Every word must appear in the bead somewhere (id, title, description, notes, design, close reason or a comment), as a substring and in any case. Quoting changes nothing. Id and title matches rank first, then the close reason, the description, notes and design, then comments. Each match shows its status, priority, how long ago it was filed or closed, the first line of its close reason, the newest `Now known` line when it was corrected, and the matching comment when only a comment matched. `bd-brief <id>` reads one in full.
+
+A LIKE search in SQL over the text columns runs into bd's 10-second read timeout on a large tracker, and over the comments it never finishes. So `bd-find` keeps a cache in `~/.cache/bd-find/` (one file per tracker, `BD_FIND_CACHE` overrides it). It reads the whole tracker the first time and once a week (`BD_FIND_FULL_DAYS`, 7), and otherwise only the beads and comments changed since its last run, from two hours before it. The beads it shows are read again live by id, so their status and text are current, and one that no longer exists is left out. On 2026-12-01, over about 20,000 beads, the whole read took 5 s and wrote 108 MB, and a later search took about 2.5 s. When bd cannot be read it answers from the cache and says how old it is; with no cache it exits 1. It never writes to the tracker. `scripts/test-bd-find` pins it, with `scripts/testdata/fake-bd-find` as bd.
+
+## Finding work quickly (bd-ready)
+
+`bd-ready` lists what `bd ready` lists, in the same order. When its list is cut off, `bd ready` 1.1.0 reads every ready bead a second time, in full, only to print "Showing 100 of N". On 2026-12-28, in the tracker this setup grew in, that took about a second with the text in the server's memory, and 9 to 18 seconds when macOS had swapped it out. `bd-ready` asks for the columns it shows and a count, in one query, in about half a second.
+
+It answers `--limit`, `--priority`, `--type`, `--assignee`, `--unassigned`, `--label` and `--exclude-label` itself. With any other option (`--json`, `--claim`, `--parent`, `--sort`...) it runs `bd ready` with the same arguments, and so it does when its own query fails. bd 1.4.2 counts with a `COUNT`, so the script can go once the pin is past it. `scripts/test-bd-ready` pins it on a scratch Dolt database (it needs `dolt`).
+
+The server side of the same problem: `scripts/bd-dolt-server install` runs the supervised server as `ProcessType` `Interactive`, because launchd throttles the CPU and I/O of a job with no type. A host installed before this change gets it by running `install` once more (it keeps its address and port; repeat `--no-local-env` if it was installed with that), in a quiet moment, since that restarts the tracker; `restart` does not read the plist again.
 
 ## Where this is going: one shared Dolt server
 
@@ -451,7 +573,9 @@ Upstream names server mode as the topology for "multiple agents writing simultan
 The kit is `scripts/bd-dolt-server`. Create a dedicated remote user on the server first (the commands are in the script's header), and keep its password out of git, for example in a mode-0600 file.
 
 1. **Network first.** The machines need a private path to the server host. A tailnet is the simple answer. Do not bind Dolt to a public address without TLS.
-2. **Supervise and bind on the server host** (an always-on machine; the kit installs a launchd agent, so macOS): `scripts/bd-dolt-server install` binds `dolt sql-server` to `0.0.0.0` on the port bd already uses **and** to a Unix socket at `.beads/dolt.sock`, then points this host's own bd at the socket (`BEADS_DOLT_SERVER_SOCKET` in `.claude/settings.local.json` and `.envrc`). The socket is what keeps the two from fighting: bd auto-starts a server whenever it believes none is running and judges that from a pid file that goes stale on every supervised restart; with a socket configured it never auto-starts. Learned live on 2026-09-01, when the first version of the kit took bd down for five minutes on one machine. bd's root user stays localhost-only; remote clients authenticate as your dedicated user. Nothing tracked in git changes. This writes `~/.claude/beads-dolt/<workspace>/server.yaml`, installs a KeepAlive launchd agent, stops bd's auto-started server and points bd at the fixed port. `scripts/bd-dolt-server status` afterwards must show exactly one `dolt sql-server` process.
+2. **Supervise and bind on the server host** (an always-on machine; the kit installs a launchd agent, so macOS): `scripts/bd-dolt-server install` binds `dolt sql-server` to `0.0.0.0` on the port it already serves, or on a first install the port bd uses, **and** to a Unix socket at `.beads/dolt.sock`, then points this host's own bd at the socket (`BEADS_DOLT_SERVER_SOCKET` in `.claude/settings.local.json` and `.envrc`). The socket is what keeps the two from fighting: bd auto-starts a server whenever it believes none is running and judges that from a pid file that goes stale on every supervised restart; with a socket configured it never auto-starts. Learned live on 2026-09-01, when the first version of the kit took bd down for five minutes on one machine. bd's root user stays localhost-only; remote clients authenticate as your dedicated user. Nothing tracked in git changes. This writes `~/.claude/beads-dolt/<workspace>/server.yaml`, installs a KeepAlive launchd agent, stops bd's auto-started server and points bd at the fixed port. `scripts/bd-dolt-server status` afterwards must show exactly one `dolt sql-server` process.
+
+   **Every launchd job that runs bd needs the socket too.** A session reads it from the settings env block, but a launchd job gets only what its own command exports. On 2026-12-01 a server host rebooted, `bd-hygiene`'s boot-time run started bd with `BEADS_DIR` alone, bd started its own server on the data directory, and the agent was locked out for twelve minutes. So the jobs this repo installs through `--install-launchd` read every `BEADS_DOLT_*` key from `<ws>/.claude/settings.local.json` at each run, with one line that `scripts/bd_launchd.py` renders and `scripts/test-bd-launchd-env` pins. A job installed before that line, or a `bd-hygiene` job installed from a copy of this repo older than 2026-12 (its copy of the line escaped the quotes: jq refused the program and nothing was exported), still runs without the socket: `scripts/bd-dolt-server status` names each such plist, and reinstalling it with its own `--install-launchd` from the main checkout fixes it.
 3. **Spike one laptop for a day** with bd's environment variables, which touch no tracked file (`bd dolt set host/port/user` writes the tracked `.beads/metadata.json` and stalls that machine's export convergence until committed): put `BEADS_DOLT_SERVER_HOST=<addr>`, `BEADS_DOLT_SERVER_PORT=<port>`, `BEADS_DOLT_SERVER_USER=beads` and `BEADS_DOLT_PASSWORD` in that workspace's `.claude/settings.local.json` env and `.envrc`, then `bd dolt test`. Compare `bd ready`, `bd list --status=open`, `bd show`, `bd close` against the loopback baseline (about 1.3, 0.6, 0.5 seconds). bd issues many small queries, so the round trip multiplies; this is the one number that decides the cutover.
 4. **Cut over**: `bd dolt set host <addr> --update-config` and `bd dolt set port 3307 --update-config` so `.beads/config.yaml` carries them for everyone (CI keeps forcing embedded on its runner until it is pointed at the server too). Then delete the Dolt half of `templates/beads-sync.sh`, `scripts/bd-resolve-conflicts`, `scripts/bd-reconcile-fork`, the fork and partition checks in `bd-health`, and the claim-sync; keep the jsonl export as a timer on the server host and an hourly `bd dolt push` from there as the backup.
 
@@ -476,11 +600,25 @@ It reports:
 | Sync liveness | No successful sync on this machine for days. |
 | Hook drift | Only on a machine still running a copy of the hook under `~/.claude/hooks/`: it is not the file `templates/` ships. Settings that reference the template in place pass by construction. |
 | Export fork | `.beads/issues.jsonl` and the Dolt store hold different issues. |
-| `in_review` backlog | Size and age. A growing backlog means merged PRs are not citing bead ids, or the sweep is dead. |
 | `BEADS_DIR` wiring | Resolves to a real database. |
 | Setup drift | The other files copied out of `templates/` are not current, or no periodic checker is installed. |
 | Git remote history | The settings below are in place, the running server has read them, and dolt is 2.5.0 or later. Without them publishes re-upload the whole store. |
 | Shared checkout convergence | The `beads/` checkout is on `main` and keeping up with `origin/main`. Reports commits the sync hook will not reset over once they have blocked it for a day (named, with the runbook), or a checkout more than 100 commits behind. The Dolt data syncs regardless, so this is the only thing that notices a machine running month-old tracker scripts. |
+| Checkout push | The sync hook has not been able to push the shared `beads/` checkout for a day, with the reason git or GitHub gave (see "The sync hook cannot push the checkout"). |
+
+### Targets, not findings
+
+The backlog sizes are not faults. Printed at every session start they were true every day, nobody could act on them inside a session, and they taught agents to scroll past the lines that do need someone (a dead sweep, a fork, version drift). So they are targets: a number, a limit, and the value a week ago.
+
+| Target | Limit | Drained by |
+|---|---|---|
+| `in-review`: beads in `in_review` | 150 (`BD_HEALTH_REVIEW_MAX`) | the nightly sweep with `--search-citing` |
+| `in-review-idle`: `in_review` beads untouched for 21 days | 0 (`BD_HEALTH_REVIEW_IDLE_MAX`) | the same, and `bd-sweep-merged --search-citing` by hand |
+| `in-progress-idle`: `in_progress` beads untouched for 30 days | 0 (`BD_HEALTH_PROGRESS_IDLE_MAX`) | whoever holds them: `in_review` or open |
+| `open-growth`: open beads added in a week, net | 150 (`BD_HEALTH_OPEN_GROWTH_MAX`) | filing less, and reading the oldest open beads |
+| `open-idle-share`: open beads untouched for 30 days | 25% (`BD_HEALTH_OPEN_STALE_SHARE_MAX`) | reading the oldest against `origin/main`: close, defer or stamp them |
+
+The limits are the thresholds these checks always had. `bd-health --targets` measures them in under a second (`--json` for machines); a full `bd-health` by hand prints them after the faults, and `--quiet`, the session hook, never does. `bd-hygiene` runs it once a day on its host and logs every value. History is one line per target per day in `~/.claude/logs/beads-targets-history.tsv`, kept on the host that measures.
 
 **Why this lives outside GitHub Actions:** the nightly sweep once stopped running because of an Actions billing failure — the job was *never started*, so no step inside the workflow could report its own death. Eight nights failed unnoticed while the `in_review` backlog grew past 360 beads. Any watchdog for a scheduled job has to run somewhere other than that job, which is why this one runs from your laptop's session hooks.
 
@@ -513,12 +651,14 @@ The sync hook writes them and `bd-health` reports a machine that does not have t
 **Finding work**
 
 ```sh
-bd ready                      # ready to work, nothing blocking
+bd-ready                      # ready to work, nothing blocking (bd ready, faster)
 bd list --status=open
 bd list --status=in_progress
 bd list --status=in_review
 bd show <id>
+bd-brief <id>                 # the same bead, corrections and newest comments first
 bd search <query>
+bd-find <words>               # every bead, closed and parked too, descriptions and comments
 bd blocked
 ```
 
@@ -609,10 +749,30 @@ Bootstrap did not reach the remote. Verify `ssh -T git@github.com`, then re-run 
 **Sync warnings in your session context**
 The sync script is fail-soft but not fail-silent. A `WARNING: beads ... failed` line means the tracker may not be syncing. Full output is in `~/.claude/logs/beads-sync.log`.
 
+**A pull refuses an uncommitted config key**
+(session output: `WARNING: this machine has STOPPED syncing the tracker`; sync log: `dolt pull FAILED` with `refusing to auto-commit 1 dirty internal config key(s) before pull: status.custom`)
+Someone ran `bd config set` on this machine for a key outside `kv.*`, and the row was never committed. Pushes still go out and nothing comes in, so the hook writes the stale marker and every bd-side duplicate check is blind. The message names `bd dolt commit`; on bd 1.1.0 that does not clear it. Read the row first:
+
+```sh
+bd sql "select * from dolt_diff('HEAD','WORKING','config')"    # which key, from what value, to what value
+```
+
+When the change is the one someone meant, commit it. These two commands are local and talk to no remote, so the rule against running `bd dolt pull` or `bd dolt push` by hand does not cover them:
+
+```sh
+bd sql "CALL DOLT_ADD('config')"
+bd sql "CALL DOLT_COMMIT('-m', 'config: <what changed>', '--author', '<committer> <email>')"
+bd sql "select * from dolt_status"                             # no row for config
+```
+
+When it is not, set the key back to the `from_value` the first command printed (`bd config set <key> "<from_value>"`) and read `dolt_status` again. That direction has not been needed yet, so check the result and do not assume it.
+
+The next sync pulls again and removes the marker.
+
 **Sync hook will not converge: hand-written commits on main**
 (`bd-health`: "Shared tracker checkout is not converging"; sync log: `push rejected with N non-export commit(s) on main ... not resetting. Blocking: <sha> <subject>; ...`)
 
-Someone committed to the shared `beads/` checkout's `main` (a script, a doc, an allowlist line) instead of working in a worktree, and `origin/main` moved before the sync hook could push it. The hook converges `main` by resetting it onto `origin/main`, and it will not reset over somebody's work — correctly — so from then on every sync refuses, and the checkout stops converging: the machine keeps running the tracker scripts and hook template from that day, and its jsonl export and setup heartbeat stop publishing. The Dolt data keeps syncing, so nothing else turns red. On 2026-09-04 three allowlist commits did this to one machine for 25 days, 429 commits behind, with the refusal logged 73 times.
+Someone committed to the shared `beads/` checkout's `main` (a script, a doc, an allowlist line) instead of working in a worktree, and `origin/main` moved before the sync hook could push it. The hook converges `main` by resetting it onto `origin/main`, and it will not reset over somebody's work — correctly — so from then on every sync refuses, and the checkout stops converging: the machine keeps running the tracker scripts and hook template from that day, and its interaction records and setup heartbeat stop publishing. The Dolt data keeps syncing, so nothing else turns red. On 2026-09-04 three allowlist commits did this to one machine for 25 days, 429 commits behind, with the refusal logged 73 times.
 
 Never push `main` by hand to get out of it, and do not `pull --rebase` the export commits either (they conflict on the jsonl every time). Instead:
 
@@ -635,12 +795,26 @@ git log --reverse --format='%h %s' origin/main..main |
    git -C "$WS/beads" status -sb                          # main...origin/main, at most the export modified
    ```
 
-   It is the hook's own convergence under its own lock: it still refuses over uncommitted work outside the export, never replays a named commit onto `origin/main` (a rebase would push it), keeps the previous `main` as a branch, and carries this machine's `interactions.jsonl` records across the reset. That file is not an export — bd appends to it and nothing regenerates it — so a bare `git reset --hard` destroys every record not yet pushed (570 of them in the case that prompted this). `issues.jsonl` needs nothing: the next `bd` write re-exports it from the database, and the next sync commits it.
+   It is the hook's own convergence under its own lock: it still refuses over uncommitted work outside the export, never replays a named commit onto `origin/main` (a rebase would push it), keeps the previous `main` as a branch, and carries this machine's `interactions.jsonl` records across the reset. That file is not an export — bd appends to it and nothing regenerates it — so a bare `git reset --hard` destroys every record not yet pushed (570 of them in the case that prompted this). `issues.jsonl` needs nothing: it is not tracked, and the next sync re-exports it from the database.
 
 Keep the backup branch until the next `bd-health` is clean.
 
 **Bead stuck in `in_progress` or `in_review` after the PR merged**
 The PR probably did not delivery-cite the bead: no `Bead:` line naming it, or a `Bead:` line naming only other beads (which makes the title and branch context). Close it by hand: `bd close <id> --reason="delivered in <PR url>"`.
+
+**The sync hook cannot push the checkout**
+(`bd-health`: "The sync hook has not been able to push the shared tracker checkout to GitHub for Nh"; sync log: `git push of main FAILED in <repo>: <reason>`)
+
+The hook commits this machine's interaction records to the shared `beads/` checkout and pushes `main`. When that push fails it logs the reason and leaves `~/.claude/logs/beads-git-push-failing-<workspace>`, which the next push that works removes. A day of failures is reported. Read the reason first:
+
+- *`exceeds GitHub's file size limit` / `GH001`*: a commit on the local `main` holds a file over 100 MB. This is what happened to `.beads/issues.jsonl` in the tracker this setup grew in, on 2026-11-22: the export had grown to 100 MB, GitHub declined every export commit from then on, on every machine, and for eight days nothing was published while the push ran with its output thrown away. The export is no longer committed. If a checkout still holds such commits, it sheds them by itself at the next sync after `origin/main` moves (the rebase conflicts and the hook resets onto `origin/main`, keeping the interaction records). The file named in the reason says what to stop committing if it is ever a different one; `.beads/interactions.jsonl` grows slowly, a few MB a month at that size.
+- *`non-fast-forward`* that stays for a day: the checkout is not converging. See "Sync hook will not converge" above.
+- *`Could not read from remote repository`* or a timeout: the network or the credential. `git -C <workspace>/beads ls-remote origin HEAD` reproduces it.
+- *a rule on the branch*: someone changed the repository's rulesets. The hook needs to push `main` directly.
+
+To see the refusal yourself, without changing anything: `git -C <workspace>/beads push --dry-run origin main` shows what would go, and the log line has what GitHub answered.
+
+A tracker created from an older copy of this repo still tracks `.beads/issues.jsonl`. Stop tracking it once, through a PR like any other change: `git rm --cached .beads/issues.jsonl`, with the `.gitignore` entry this repo ships. Every machine's checkout then converges by itself as described above.
 
 **`bd-health` says the nightly sweep is stale**
 Open your repo's Actions tab. Most likely causes, in order: GitHub Actions billing/spend limit (the job shows as failed in ~4s with "the job was not started"), an expired `BEADS_SWEEP_TOKEN`, or GitHub having disabled the schedule after repo inactivity.
@@ -649,7 +823,7 @@ Open your repo's Actions tab. Most likely causes, in order: GitHub Actions billi
 `.beads/issues.jsonl` and your local Dolt store hold different issues, so the tracker has split into two lineages. The database is the source of truth; the jsonl is only its export.
 
 - *JSONL-only records*: someone else's lineage is ahead of yours. `scripts/bd-export-jsonl` will not overwrite them, so the sync hook logs a `jsonl export (rc=3)` block in `~/.claude/logs/beads-sync.log` and leaves the file alone. Fix by pulling their lineage in: `bd dolt pull` (the sync hook does this), then let the next hook run rewrite the jsonl.
-- *Dolt-only records*: your export is frozen, so the committed jsonl — and with it the GitHub issue view and anything reading it — is stale. Usually the same cause: the export is blocked by JSONL-only records, so clearing those clears this too.
+- *Dolt-only records*: your export is frozen, so the local jsonl and anything reading it (`bd-correct --queue`, `bd-health`'s own fork check) is stale. Usually the same cause: the export is blocked by JSONL-only records, so clearing those clears this too.
 
 A pull only fixes it when the other lineage actually pushed those issues to `refs/dolt/data`. When it did not, they exist on your machine *only* as jsonl — the git convergence at the bottom of the sync hook brought them in — and no number of pulls will find them. That is the fork that keeps coming back (healed by hand three times in three days, back within a day each time). `scripts/bd-reconcile-fork` closes that gap by importing the JSONL-only records into the local store:
 
@@ -780,7 +954,7 @@ bd dolt push                                                   # publishes the m
 cd "$WS/beads" && bd dolt pull                                 # if refused as schema-skewed:
 bd bootstrap                                                   #   replaces the local database from the migrated remote - safe only because step 1 pushed
 bd doctor
-bd statuses | grep -q in_review || bd config set status.custom "in_review:wip"
+bd statuses | grep -q in_review || echo 'custom statuses missing: follow "Adding a custom status" in section 6, a bare bd config set stops this machine pulling'
 
 # 5. Merge the BD_VERSION 1.3.0 PR. The nightly bootstraps from the migrated
 #    refs/dolt/data; check the next run is green.

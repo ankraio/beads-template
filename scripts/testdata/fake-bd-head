@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""A fake bd for scripts/test-bd-brief and scripts/test-bd-correct.
+
+It models only the five calls bd-brief and bd-correct make, and exits 64 on
+anything else, so a change in how those scripts call bd fails loudly here
+instead of being answered with "" and passing.
+
+State is one JSON file, $FAKE_BD_DB: {"issues": {id: {...}}, "comments": {id: [...]}}.
+Every call is appended to $FAKE_BD_CALLS.
+  FAKE_BD_FAIL=<command>[,<command>]   that command exits 1 and changes nothing
+  FAKE_BD_TRUNCATE=first|always        `update` stores only half of the description:
+                                       on the first update, or on every one
+  FAKE_BD_NOW=<iso timestamp>          created_at for comments it writes
+"""
+import json
+import os
+import sys
+
+db_path = os.environ["FAKE_BD_DB"]
+arguments = sys.argv[1:]
+with open(os.environ["FAKE_BD_CALLS"], "a") as calls:
+    calls.write(" ".join(arguments) + "\n")
+with open(db_path) as handle:
+    db = json.load(handle)
+issues, comments = db["issues"], db["comments"]
+
+
+def save():
+    with open(db_path, "w") as handle:
+        json.dump(db, handle)
+
+
+def option(name):
+    return arguments[arguments.index(name) + 1] if name in arguments else None
+
+
+if not arguments:
+    sys.exit(64)
+command = arguments[0]
+if command in (os.environ.get("FAKE_BD_FAIL") or "").split(","):
+    print(f"Error: fake bd refused {command}", file=sys.stderr)
+    sys.exit(1)
+
+if command in ("show", "comments") and arguments[-1] == "--json" and len(arguments) == 3:
+    bead_id = arguments[1]
+    if bead_id not in issues:
+        print(f'Error fetching {bead_id}: no issue found matching "{bead_id}"', file=sys.stderr)
+        sys.exit(1)
+    if command == "show":
+        issue = dict(issues[bead_id], id=bead_id, comment_count=len(comments.get(bead_id, [])))
+        print(json.dumps([issue]))
+    else:
+        print(json.dumps(comments.get(bead_id, [])))
+elif command == "update" and option("--body-file") == "-":
+    bead_id = arguments[1]
+    text = sys.stdin.read()
+    mode = os.environ.get("FAKE_BD_TRUNCATE")
+    if mode == "always" or (mode == "first" and not db.get("truncated")):
+        db["truncated"] = True
+        text = text[: len(text) // 2]
+    issues[bead_id]["description"] = text
+    if option("--title") is not None:
+        issues[bead_id]["title"] = option("--title")
+    save()
+    print(f"Updated issue: {bead_id}")
+elif command == "comment" and arguments[2:] == ["--stdin"]:
+    bead_id = arguments[1]
+    comments.setdefault(bead_id, []).append({
+        "id": str(len(comments.get(bead_id, [])) + 1), "issue_id": bead_id, "author": "tester",
+        "text": sys.stdin.read().rstrip("\n"),
+        "created_at": os.environ.get("FAKE_BD_NOW", "2026-11-30T12:00:00Z")})
+    save()
+    print("Comment added")
+elif arguments == ["sql", "select issue_id, text from comments where text like 'Relied-on:%'", "--json"]:
+    print(json.dumps([{"issue_id": bead_id, "text": comment["text"]}
+                      for bead_id, thread in comments.items() for comment in thread
+                      if comment["text"].startswith("Relied-on:")]))
+else:
+    print(f"fake bd: unexpected call: {' '.join(arguments)}", file=sys.stderr)
+    sys.exit(64)

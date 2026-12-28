@@ -151,7 +151,7 @@ check export-lag 0 1 1 "$log" "$((JSONL_AT + 7200))" \
     "beads filed hours after the last full sync are export lag"
 
 # ...but an export that has not run in a day while the database has issues it
-# lacks is frozen, and the committed jsonl — the GitHub issue view — is stale.
+# lacks is frozen, and the local jsonl, with whatever reads it, is stale.
 check export-frozen 0 1 1 "$log" "$((JSONL_AT + FORK_EXPORT_GRACE + 3600))" \
     "a Dolt-only fork with a stale jsonl is a frozen export"
 # Exactly at the grace boundary counts as stale: the window is generous
@@ -393,6 +393,99 @@ done
 for v in ok "" something-else; do
     if [ -z "$(history_finding "$v")" ]; then pass "'$v' says nothing"; else fail "'$v' says nothing" "$(history_finding "$v")"; fi
 done
+
+# --- 13. the checkout's own commits reach GitHub ------------------------------
+echo "git_push_verdict:"
+GPNOW=1796000000
+GPM="$TMP/git-push-marker"
+gp() { git_push_verdict "$GPM" "$GPNOW" 24; }
+rm -f "$GPM"; gp
+[ "$GP_VERDICT" = ok ] && pass "no marker is a push that works" || fail "no marker is a push that works" "got $GP_VERDICT"
+printf '%s\n%s\n' $((GPNOW - 2 * 3600)) "! [rejected] main -> main (non-fast-forward)" >"$GPM"; gp
+[ "$GP_VERDICT" = recent ] && pass "two hours of failures is not reported yet" || fail "two hours of failures is not reported yet" "got $GP_VERDICT"
+printf '%s\n%s\n' $((GPNOW - 30 * 3600)) "File .beads/issues.jsonl is 112.45 MB; GH001: Large files detected" >"$GPM"; gp
+[ "$GP_VERDICT" = failing ] && pass "thirty hours is reported" || fail "thirty hours is reported" "got $GP_VERDICT"
+[ "$GP_HOURS" = 30 ] && pass "with the hours" || fail "with the hours" "got $GP_HOURS"
+[ "$GP_REASON" = "File .beads/issues.jsonl is 112.45 MB; GH001: Large files detected" ] && pass "and the reason the hook recorded" || fail "and the reason the hook recorded" "got '$GP_REASON'"
+[ -n "$GP_SINCE" ] && pass "and the time it began" || fail "and the time it began" "empty"
+printf '%s\n%s\n' $((GPNOW - 24 * 3600)) "x" >"$GPM"; gp
+[ "$GP_VERDICT" = failing ] && pass "exactly a day is reported" || fail "exactly a day is reported" "got $GP_VERDICT"
+printf '%s\n%s\n' $((GPNOW + 3600)) "x" >"$GPM"; gp
+[ "$GP_VERDICT" = recent ] && [ "$GP_HOURS" = 0 ] && pass "a time in the future is not a long failure" || fail "a time in the future is not a long failure" "got $GP_VERDICT $GP_HOURS"
+printf 'yesterday\nx\n' >"$GPM"; gp
+[ "$GP_VERDICT" = unknown ] && pass "a marker with no time is unknown, not healthy" || fail "a marker with no time is unknown, not healthy" "got $GP_VERDICT"
+: >"$GPM"; gp
+[ "$GP_VERDICT" = unknown ] && pass "so is an empty marker" || fail "so is an empty marker" "got $GP_VERDICT"
+rm -f "$GPM"
+
+# --- targets: the backlog sizes, out of session start --------------------------
+# A target is a number, a limit and the value a week ago. The history is one line
+# per target per day; the first measurement of a day stands, so a second run
+# cannot move what the next week compares against.
+echo "targets:"
+TH=$TMP/targets.tsv
+target_record "$TH" 2026-12-01 in-review 400
+target_record "$TH" 2026-12-01 in-review 999
+[ "$(grep -c 'in-review' "$TH")" = 1 ] && grep -q "^2026-12-01	in-review	400$" "$TH" \
+    && pass "the first measurement of a day stands" || fail "the first measurement of a day stands" "$(cat "$TH")"
+target_record "$TH" 2026-12-01 in-review-idle 30
+[ "$(grep -c . "$TH")" = 2 ] && pass "another target on the same day is its own line" \
+    || fail "another target on the same day is its own line" "$(cat "$TH")"
+target_record "$TH" 2026-12-02 in-review abc
+target_record "$TH" 2026-12-02 in-review ""
+[ "$(grep -c . "$TH")" = 2 ] && pass "a value that is not a number records nothing" \
+    || fail "a value that is not a number records nothing" "$(cat "$TH")"
+target_record "$TH" 2026-12-02 open-growth -35
+grep -q "^2026-12-02	open-growth	-35$" "$TH" && pass "a negative growth is a number" \
+    || fail "a negative growth is a number" "$(cat "$TH")"
+
+THNOW=$(date -u -j -f '%Y-%m-%d %H:%M:%S' '2026-12-08 12:00:00' +%s 2>/dev/null \
+    || date -u -d '2026-12-08 12:00:00' +%s)
+printf '2026-11-20\tin-review\t300\n2026-11-25\tin-review\t350\n2026-12-01\tin-review\t400\n2026-12-05\tin-review\t420\n2026-11-28\tin-review-idle\t50\n2026-11-20\topen-growth\t9\n' >"$TH"
+got=$(target_week_ago "$TH" in-review "$THNOW")
+[ "$got" = 400 ] && pass "a week ago is the newest value 7 to 14 days back" || fail "a week ago is the newest value 7 to 14 days back" "got '$got'"
+got=$(target_week_ago "$TH" in-review-idle "$THNOW")
+[ "$got" = 50 ] && pass "of that target, not another" || fail "of that target, not another" "got '$got'"
+got=$(target_week_ago "$TH" open-growth "$THNOW")
+[ -z "$got" ] && pass "a value older than 14 days is no week-ago value" || fail "a value older than 14 days is no week-ago value" "got '$got'"
+got=$(target_week_ago "$TMP/no-such-history" in-review "$THNOW")
+[ -z "$got" ] && pass "no history is no week-ago value" || fail "no history is no week-ago value" "got '$got'"
+
+TARGETS_HISTORY=$TMP/targets2.tsv
+now=$THNOW
+tlines=() tjson=() tmissed=0
+printf '2026-11-30\tin-review\t500\n' >"$TARGETS_HISTORY"
+target in-review 428 150 "in_review beads" "Why one."
+target open-growth -1035 150 "open beads added in a week, net" "Why two."
+target open-idle-share 37 25 "open beads untouched for 30+ days" "Why three." "%"
+target in-review-idle "" 0 "in_review beads untouched" "A query that failed."
+[ "${#tlines[@]}" = 3 ] && [ "$tmissed" = 2 ] && pass "two of three missed; a value that is not a number is no target" \
+    || fail "two of three missed; a value that is not a number is no target" "lines=${#tlines[@]} missed=$tmissed"
+[ "${tlines[0]}" = "[MISSED] in_review beads: 428, target at most 150, a week ago 500. Why one." ] \
+    && pass "a missed target says its value, its limit and the value a week ago" || fail "a missed target says its value, its limit and the value a week ago" "${tlines[0]}"
+[ "${tlines[1]}" = "[met] open beads added in a week, net: -1035, target at most 150. Why two." ] \
+    && pass "a met one says so, with no week-ago value when there is none" || fail "a met one says so, with no week-ago value when there is none" "${tlines[1]}"
+[ "${tlines[2]}" = "[MISSED] open beads untouched for 30+ days: 37%, target at most 25%. Why three." ] \
+    && pass "a share carries its unit on both numbers" || fail "a share carries its unit on both numbers" "${tlines[2]}"
+[ "$(grep -c '^2026-12-08	' "$TARGETS_HISTORY")" = 3 ] && pass "each measured target is recorded for today" \
+    || fail "each measured target is recorded for today" "$(cat "$TARGETS_HISTORY")"
+if JSON=1 print_targets | jq -e '.date == "2026-12-08" and .count == 3 and .missed == 2
+        and .targets[0].name == "in-review" and .targets[0].week_ago == 500 and .targets[0].met == false
+        and .targets[1].value == -1035 and .targets[1].week_ago == null and .targets[1].met == true' >/dev/null; then
+    pass "the JSON bd-hygiene reads"
+else
+    fail "the JSON bd-hygiene reads" "$(JSON=1 print_targets)"
+fi
+out=$(print_targets)
+case "$out" in
+    "bd-health targets: 2 of 3 missed."*) pass "the text report leads with the count" ;;
+    *) fail "the text report leads with the count" "$out" ;;
+esac
+tlines=() tjson=() tmissed=0
+target in-review 150 150 "in_review beads" "Why."
+[ "$tmissed" = 0 ] && pass "a value at its limit is met" || fail "a value at its limit is met" "missed=$tmissed"
+[ -z "$(QUIET=1 print_targets)" ] && pass "quiet with every target met prints nothing" \
+    || fail "quiet with every target met prints nothing" "$(QUIET=1 print_targets)"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

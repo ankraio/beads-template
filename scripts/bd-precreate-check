@@ -109,20 +109,36 @@ def load_open_beads():
                 return build_corpus(json.load(handle))
         except (OSError, json.JSONDecodeError):
             return []
+    payload = bd_list([])
+    if payload is None:
+        return []
+    beads = build_corpus(payload)
+    # A parked bead is out of `bd list` (its status is frozen), and it is the
+    # finding most likely to be filed a second time: nobody took it the first
+    # time, so the next person to hit the problem will not have seen it worked.
+    # A tracker with no parked status answers an error, which reads as none.
+    parked = bd_list(["--status", "parked", "--limit", "0"])
+    if parked is not None:
+        listed = {bead["id"] for bead in beads}
+        beads.extend(bead for bead in build_corpus(parked) if bead["id"] not in listed)
+    return beads
+
+
+def bd_list(extra):
+    """One `bd list --json` read, or None when bd cannot answer it."""
     try:
         completed = subprocess.run(
-            ["bd", "list", "--json"],
+            ["bd", "list"] + extra + ["--json"],
             capture_output=True, text=True, timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     if completed.returncode != 0 or not completed.stdout.strip():
-        return []
+        return None
     try:
-        payload = json.loads(completed.stdout)
+        return json.loads(completed.stdout)
     except json.JSONDecodeError:
-        return []
-    return build_corpus(payload)
+        return None
 
 
 def build_corpus(payload):
@@ -270,10 +286,14 @@ def main():
         if bead["status"] in ("in_progress", "in_review"):
             owner = bead["assignee"] or "someone"
             marker = "   <-- %s, %s is on it" % (bead["status"], owner)
+        elif bead["status"] == "parked":
+            marker = "   <-- parked: nobody took it. Take it: bd-park --take %s" % bead["id"]
         print("  %3d%%  %-14s %s%s" % (round(value * 100), bead["id"], bead["title"][:96], marker))
     print()
     print("Read them with:  bd show %s" % " ".join(bead["id"] for _, bead in matches))
     print("If one covers your work, update it (bd comment / bd update) instead of filing a twin.")
+    if any(bead["status"] == "parked" for _, bead in matches):
+        print("A parked bead is open again within a day of a comment on it: add what you found there.")
     return 1
 
 

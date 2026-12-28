@@ -40,11 +40,19 @@ The through-line: **an instrument that cannot observe must never report as thoug
 | `templates/workspace-CLAUDE.md` | Agent rules, copied to your workspace root as `CLAUDE.md`. **Edit the rules here**, not only in your local copy. |
 | `templates/workspace-settings.json` | Workspace `.claude/settings.json`: `BEADS_DIR` plus the session hooks. |
 | `templates/beads-sync.sh` | The session-hook sync script, referenced in place by the settings (it relocates itself to a temp copy at start). |
-| `scripts/bd-health` | Reports tracker automation that has quietly died. Report-only. |
+| `scripts/bd-health` | Reports tracker automation that has quietly died. Report-only. `--targets` measures the backlog sizes against their limits instead. |
 | `scripts/bd-dup-check` | Reports likely-duplicate beads. Report-only. Run hourly by `bd-hygiene`, no longer at session start. |
-| `scripts/bd-dolt-server` | Shared-server kit: run `dolt sql-server` as a supervised launchd agent, optionally network-bound, and point bd at it. |
-| `scripts/bd-hygiene` | Hourly hygiene from one host: duplicates, stale beads, oldest in_progress/in_review. Findings go to a log file. |
-| `templates/PRIME.md` | Copied to `.beads/PRIME.md`: what `bd prime` injects at session start, the team's rules in ~2 KB instead of bd's 111 KB default. |
+| `scripts/bd-dolt-server` | Shared-server kit: run `dolt sql-server` as a supervised launchd agent, optionally network-bound, and point bd at it. `status` also names any launchd job from this checkout that runs bd without the socket. |
+| `scripts/bd_launchd.py` | The command line a launchd job that runs bd starts with (it exports the workspace's `BEADS_DOLT_*` settings at each run), and the check `bd-dolt-server status` prints. |
+| `scripts/bd-hygiene` | Hourly hygiene from one host: duplicates every hour, and the tracker's targets (`bd-health --targets`) once a day. Findings go to a log file. |
+| `scripts/bd-brief` | Reads a bead newest state first: corrections, the last `verify <date>` verdict and the newest comments, then the description as filed. Never writes. Linked next to `bd` by `bd-setup-sync`. |
+| `scripts/bd-correct` | Puts a dated `Now known` line at the top of a bead whose title or description turned out wrong, optionally with a new title; the original text stays below it. `--holds` records that the top was checked and stands, `--queue` lists beads whose log has outrun their top. After a correction it names the beads whose fixes took their cause from this one (the `Relied-on:` records `bd-sweep-merged` copies from merged PR bodies). Linked next to `bd` by `bd-setup-sync`. |
+| `scripts/bd_head.py` | What the top of a bead is and whether its log has outrun it: the module `bd-brief` and `bd-correct` share. |
+| `scripts/bd-ready` | Lists what `bd ready` lists, without loading the whole backlog to count it. Runs `bd ready` itself for any option it does not answer. Never writes. Linked next to `bd` by `bd-setup-sync`. |
+| `scripts/bd-find` | Searches every bead, closed and parked included, for every word given, in the id, title, description, notes, design, close reason and comments, and shows each match's status, age, close reason and newest `Now known` correction. Read only. Keeps a local cache and reads only what changed since its last run. Linked next to `bd` by `bd-setup-sync`. |
+| `scripts/bd-undefer-due` | Hourly from one host: reopens a deferred bead once its `--until` date has passed, with a comment that keeps the date. Dry-run by default. |
+| `scripts/bd-park` | Daily from one host: parks an open P2 to P4 bead nobody took for 45 days (no owner, no pull request, no `needs-human`), parks a bead filed from 2026-12-01 that nobody took 7 days after filing unless it is a child of something being worked, brings a parked bead back to open when someone comments on it, gives it an owner or rates it P0 or P1, and re-rates to P2 a P0 or P1 nobody took for 14 days (an incident, a security finding or a HUMAN action keeps its priority and gets a comment saying a person decides). `--take <id>` puts one back and claims it. Dry-run by default. Linked next to `bd` by `bd-setup-sync`. |
+| `templates/PRIME.md` | Copied to `.beads/PRIME.md`: what `bd prime` injects at session start, the team's rules in about 6 KB instead of bd's 111 KB default. |
 | `scripts/bd-sweep-merged` | Closes beads whose delivering PRs have all merged. Dry-run by default. |
 | `scripts/bd-reconcile-fork` | Heals an export fork: imports JSONL-only beads into the local Dolt store. Dry-run by default. |
 | `scripts/bd-setup-sync` | Is *this* machine running the current setup? Installs what is stale; refuses to overwrite what may be newer. |
@@ -110,4 +118,4 @@ Silent when clean. It is the thing that tells you when the nightly sweep has sto
 
 ---
 
-Last refreshed from the production setup on 2026-11-06. Built at [Ankra](https://ankra.io) and shared as-is under the [MIT license](LICENSE). Upstream beads: https://github.com/gastownhall/beads
+Last refreshed from the production setup on 2026-12-28. Built at [Ankra](https://ankra.io) and shared as-is under the [MIT license](LICENSE). Upstream beads: https://github.com/gastownhall/beads

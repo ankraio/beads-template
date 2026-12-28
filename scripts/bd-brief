@@ -1,0 +1,227 @@
+#!/usr/bin/env -S python3 -I
+"""bd-brief: read a bead the way it should be relied on, newest state first.
+
+`bd show` prints a bead in the order it was written: title and description as
+filed, then every comment oldest first. So the newest reading of the problem
+is the last thing printed, and a read that is cut with `head` (65% of the
+`bd show` commands in a three-day sample were piped or filtered) keeps the
+oldest part. A review of one tracker on 2026-11-30 found 59 of 60 corrected
+beads still showing the claim they were filed with.
+
+bd-brief prints the same bead in the order a reader needs:
+
+    1. one line of state: type, priority, status, age, last activity
+    2. the title
+    3. the `Now known` lines at the top of the description (scripts/bd-correct)
+    4. a CHECK line when later comments read like a correction and the top
+       was not updated after them
+    5. the last verify verdict, the close reason, the notes
+    6. the newest comments, newest first
+    7. the description, as filed
+    8. how many older comments were left out, and how to read them
+
+It prints about 6,000 characters at most. `--full` lifts every cap.
+
+Usage:
+  bd-brief <id> [<id> ...]      brief each bead
+  bd-brief <id> --comments 5    show the 5 newest comments (default 3)
+  bd-brief <id> --full          nothing trimmed, every comment, newest first
+
+Exit: 0 printed, 1 bd could not read a bead, 2 usage. Never writes.
+Env: BD_BIN (default bd), BD_HEAD_TODAY (pins "today" for the tests).
+"""
+
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import bd_head as head  # noqa: E402
+
+BUDGET = 6000          # characters for one bead unless --full
+COMMENT_CAP = 600
+NOTES_CAP = 800
+VERIFY_CAP = 300
+DESIGN_CAP = 1000
+DESCRIPTION_FLOOR = 1200
+STALE_AFTER_DAYS = 14
+
+
+def trim(text, cap, full):
+    text = (text or "").strip()
+    if full or len(text) <= cap:
+        return text
+    kept = text[:cap].rstrip()
+    return f"{kept} ... [+{len(text) - len(kept)} characters]"
+
+
+def block(text):
+    return "\n".join(("  " + line) if line else "" for line in text.splitlines())
+
+
+def ago(date, now):
+    days = head.days_between(date, now)
+    if days is None:
+        return date[:10]
+    if days <= 0:
+        return f"{date[:10]}, today"
+    return f"{date[:10]}, {days} day{'s' if days != 1 else ''} ago"
+
+
+def render(issue, comments, comments_error, newest, full):
+    now = head.today()
+    bead_id = issue["id"]
+    description = issue.get("description") or ""
+    head_lines, rest = head.split_head(description)
+    open_corrections = head.unanswered(description, comments)
+    open_ids = {id(c) for c in open_corrections}
+
+    last_activity = max([issue.get("updated_at") or ""] + [c.get("created_at") or "" for c in comments])
+    state = [
+        bead_id,
+        f"{issue.get('issue_type', 'task')} P{issue.get('priority', '?')}",
+        issue.get("status", "?"),
+        f"filed {ago(issue.get('created_at') or '', now)}",
+        f"last activity {ago(last_activity, now)}",
+    ]
+    if comments_error:
+        # Say how many there are and that they were not read: "0 comments" here
+        # would tell the reader there is no newer state to look for.
+        state.append(f"{issue.get('comment_count', '?')} comments, NOT READ")
+    else:
+        state.append(f"{len(comments)} comment{'s' if len(comments) != 1 else ''}")
+    out = [" | ".join(state)]
+    extra = []
+    if issue.get("assignee"):
+        extra.append(f"assignee {issue['assignee']}")
+    if issue.get("labels"):
+        extra.append("labels " + " ".join(issue["labels"]))
+    if issue.get("parent"):
+        extra.append(f"parent {issue['parent']}")
+    if issue.get("defer_until"):
+        extra.append(f"deferred until {issue['defer_until'][:10]}")
+    if extra:
+        out.append(" | ".join(extra))
+
+    out += ["", "TITLE", block(issue.get("title") or "")]
+
+    if head_lines:
+        out += ["", "NOW KNOWN (newest first; this replaces what the description says below)"]
+        out += [f"  {date}: {text}" for date, text in head_lines]
+
+    if open_corrections:
+        days = ", ".join(sorted({(c.get("created_at") or "")[:10] for c in open_corrections}))
+        count = len(open_corrections)
+        out += ["", "CHECK BEFORE RELYING ON THE TOP",
+                f"  {count} later comment{'s' if count != 1 else ''} ({days}) read"
+                f"{'s' if count == 1 else ''} like a correction, and the title and description"
+                " were not updated after. Marked ! below.",
+                f"  Top is wrong:  bd-correct {bead_id} \"<what we know now>\" [--title \"<new title>\"]",
+                f"  Top holds:     bd-correct {bead_id} --holds \"<why>\""]
+
+    if issue.get("status") == "closed":
+        out += ["", f"CLOSED {(issue.get('closed_at') or '')[:10]}",
+                block(trim(issue.get("close_reason") or "(no reason recorded)", COMMENT_CAP, full))]
+
+    verify = [c for c in comments if head.VERIFY.match(c.get("text") or "")]
+    if verify:
+        out += ["", "LAST VERIFY", block(trim(verify[-1]["text"], VERIFY_CAP, full))]
+
+    if issue.get("notes"):
+        out += ["", "NOTES", block(trim(issue["notes"], NOTES_CAP, full))]
+
+    def comment_lines(comment):
+        mark = "! " if id(comment) in open_ids else ""
+        stamp = f"[{mark}{(comment.get('created_at') or '')[:10]} {comment.get('author') or '?'}]"
+        return block(f"{stamp} {trim(comment.get('text'), COMMENT_CAP, full)}")
+
+    shown = comments if full else comments[-newest:] if newest > 0 else []
+    shown_ids = {id(c) for c in shown}
+    if comments_error:
+        out += ["", f"COMMENTS could not be read ({comments_error}). Read them: bd comments {bead_id}"]
+    elif shown:
+        label = "COMMENTS" if len(shown) == len(comments) else f"NEWEST COMMENTS ({len(shown)} of {len(comments)})"
+        out += ["", f"{label}, newest first"]
+        out += [comment_lines(c) for c in reversed(shown)]
+
+    older_corrections = [c for c in open_corrections if id(c) not in shown_ids]
+    if older_corrections:
+        out += ["", "OLDER COMMENTS THAT MAY CORRECT THE TOP, newest first"]
+        out += [comment_lines(c) for c in list(reversed(older_corrections))[:2]]
+        if len(older_corrections) > 2:
+            out.append(f"  and {len(older_corrections) - 2} more: bd comments {bead_id}")
+
+    used = sum(len(line) + 1 for line in out)
+    filed = (issue.get("created_at") or "")[:10]
+    body = rest if head_lines else description
+    out += ["", f"DESCRIPTION (as filed {filed})",
+            block(trim(body, max(DESCRIPTION_FLOOR, BUDGET - used - 400), full) or "(empty)")]
+    for key, title, cap in (("acceptance_criteria", "ACCEPTANCE", NOTES_CAP), ("design", "DESIGN", DESIGN_CAP)):
+        if issue.get(key):
+            out += ["", title, block(trim(issue[key], cap, full))]
+
+    hidden = [c for c in comments if id(c) not in shown_ids]
+    if hidden and not comments_error:
+        first = (hidden[0].get("created_at") or "")[:10]
+        last = (hidden[-1].get("created_at") or "")[:10]
+        out += ["", f"OLDER COMMENTS: {len(hidden)} not shown ({first} to {last}). "
+                    f"All of them: bd-brief {bead_id} --full"]
+
+    checked = head.last_checked(description, comments)
+    age = head.days_between(issue.get("created_at") or "", now)
+    since = head.days_between(checked, now) if checked else None
+    if issue.get("status") != "closed" and age is not None and age > STALE_AFTER_DAYS \
+            and (since is None or since > STALE_AFTER_DAYS):
+        when = f"last checked {checked}" if checked else "never checked since it was filed"
+        out += ["", f"This bead is {age} days old and was {when}. Treat its cause as a lead: "
+                    "confirm it on origin/main or live before relying on it."]
+    return "\n".join(out)
+
+
+def main(argv):
+    ids, newest, full = [], 3, False
+    arguments = list(argv)
+    while arguments:
+        argument = arguments.pop(0)
+        if argument in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if argument == "--full":
+            full = True
+        elif argument == "--comments":
+            if not arguments or not arguments[0].isdigit():
+                print("bd-brief: --comments needs a number", file=sys.stderr)
+                return 2
+            newest = int(arguments.pop(0))
+        elif argument.startswith("-"):
+            print(f"bd-brief: unknown option {argument}", file=sys.stderr)
+            return 2
+        else:
+            ids.append(argument)
+    if not ids:
+        print("usage: bd-brief <id> [<id> ...] [--comments N] [--full]", file=sys.stderr)
+        return 2
+
+    failed = 0
+    for index, bead_id in enumerate(ids):
+        if index:
+            print("\n" + "-" * 78 + "\n")
+        try:
+            issue = head.load_issue(bead_id)
+        except head.BdError as error:
+            print(f"bd-brief: {bead_id}: {error}", file=sys.stderr)
+            failed = 1
+            continue
+        comments, comments_error = [], ""
+        # A bead whose comments cannot be read is still worth printing, as long
+        # as it says the newest state is missing rather than implying none.
+        try:
+            comments = head.load_comments(bead_id)
+        except head.BdError as error:
+            comments_error = str(error)
+        print(render(issue, comments, comments_error, newest, full))
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

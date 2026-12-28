@@ -1,0 +1,844 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/bd-park, with a fake bd. No tracker, no network.
+#
+# What they pin, in order of what would hurt most if it broke:
+#   1. it parks only an open bead the rule names: P2 to P4, no owner, no pull
+#      request, no needs-human, not an epic or a decision, not waiting on a
+#      live bead, idle for the whole window
+#   2. what automation writes is not activity (the verify stamp and the
+#      verdict comments), and what a person writes is
+#   3. a bead somebody touched after the list was read is not parked
+#   4. without --apply it writes nothing, and a stale copy of the tracker
+#      refuses --apply
+#   5. a parked bead comes back when someone acts on it, and only then
+#   6. it never writes the status list itself: on a tracker without the
+#      parked status it refuses (a bd config set stops the machine syncing)
+#   8. --apply holds the sync hook's lock while it writes, waits for a sync
+#      that holds it, never takes it from a live owner, and gives it back
+#   7. the gate at filing: a bead filed on or after the start date that nobody
+#      took in 7 days is parked, unless it is a child of something being
+#      worked or came back from parked; a bead from before that date is not
+#
+# Run: scripts/test-bd-park
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+PARK="$SCRIPT_DIR/bd-park"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/bin"
+
+# --- fake bd ----------------------------------------------------------------
+# Models exactly the calls the script makes and exits 64 on anything else, so
+# a new call cannot pass by accident. The five reads are answered from the
+# fixture, keyed on the table each one names: the SQL itself is checked
+# against the live tracker (scripts/bd-park with no arguments), not here.
+#   FAKE_BD_DB      json: {"issues": {id: {...}}, "comments": {id: [{created_at, text}]},
+#                          "waiting": [id], "parents": {child: parent},
+#                          "status_custom": "in_review:wip"}
+#   FAKE_BD_CALLS   log of every call
+#   FAKE_BD_FAIL    comma list of "<command>" or "<command>:<id>" that exit 1
+#   FAKE_BD_RACE    "<id>:<what>": the bead changed after the list was read
+#                   (claimed, rerated, labelled, changed, commented, closed)
+#   FAKE_BD_NOW     the time a write is stamped with
+cat > "$TMP/bin/bd" <<'FAKE'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+db_path = os.environ["FAKE_BD_DB"]
+db = json.load(open(db_path))
+now = os.environ.get("FAKE_BD_NOW", "2026-11-30T12:00:00Z")
+with open(os.environ["FAKE_BD_CALLS"], "a") as log:
+    log.write(" ".join(a.replace("\n", " ") for a in args) + "\n")
+if os.environ.get("FAKE_BD_LOCK_SEEN") and args[:1] in (["update"], ["comment"]):
+    try:
+        owner = open(os.path.join(os.environ["BD_PARK_SYNC_LOCK"], "pid")).read().strip()
+    except OSError:
+        owner = ""
+    with open(os.environ["FAKE_BD_LOCK_SEEN"], "a") as seen:
+        seen.write(("held-by-the-run" if owner == str(os.getppid()) else f"held-by-{owner}" if owner else "free") + "\n")
+fail = [f for f in os.environ.get("FAKE_BD_FAIL", "").split(",") if f]
+def failing(command, bead=None):
+    return command in fail or (bead and f"{command}:{bead}" in fail)
+def save():
+    json.dump(db, open(db_path, "w"))
+def die(text):
+    sys.stderr.write(text + "\n"); sys.exit(1)
+PULL = "github.com/acme/"
+def has_pr(text):
+    return PULL in (text or "") and "/pull/" in (text or "")
+live = [i for i in db["issues"].values() if i["status"] in ("open", "parked")]
+
+if args[:1] == ["sql"] and len(args) == 3 and args[2] == "--json":
+    query = args[1]
+    if failing("sql"):
+        die("Error: database is locked")
+    if os.environ.get("FAKE_BD_GARBAGE"):
+        print("not json"); sys.exit(0)
+    if "from issues i" in query:
+        print(json.dumps([{
+            "id": i["id"], "status": i["status"], "priority": i["priority"], "issue_type": i["issue_type"],
+            "assignee": i.get("assignee") or "", "title": i["title"], "created_at": i["created_at"],
+            "updated_at": i["updated_at"], "verified": (i.get("metadata") or {}).get("verified", ""),
+            "has_pr": 1 if has_pr(i.get("description")) else 0, "last_event": i.get("last_event"),
+        } for i in live])); sys.exit(0)
+    if "from comments c" in query:
+        out = []
+        for i in live:
+            for c in db["comments"].get(i["id"], []):
+                out.append({"issue_id": i["id"], "created_at": c["created_at"], "head": c["text"][:60],
+                            "has_pr": 1 if has_pr(c["text"]) else 0})
+        print(json.dumps(out)); sys.exit(0)
+    if "from labels l" in query:
+        # Every label: the script names the ones it wants in its query and ignores the rest.
+        print(json.dumps([{"issue_id": i["id"], "label": l} for i in live for l in i.get("labels", [])]))
+        sys.exit(0)
+    if "from dependencies d" in query:
+        print(json.dumps([{"issue_id": i} for i in db.get("waiting", [])])); sys.exit(0)
+    if "from dependencies k" in query:
+        out = []
+        for child, parent in db.get("parents", {}).items():
+            p, c = db["issues"].get(parent), db["issues"].get(child)
+            if p and c and p["status"] != "closed":
+                out.append({"child": child, "parent": parent, "parent_status": p["status"],
+                            "parent_assignee": p.get("assignee") or "", "child_status": c["status"]})
+        print(json.dumps(out)); sys.exit(0)
+if args[:1] == ["show"] and len(args) == 3 and args[2] == "--json":
+    bead = args[1]
+    if failing("show", bead):
+        die("Error: connection refused")
+    issue = dict(db["issues"][bead])
+    issue["comment_count"] = len(db["comments"].get(bead, []))
+    race = os.environ.get("FAKE_BD_RACE", "")
+    if race.startswith(bead + ":"):
+        what = race.split(":", 1)[1]
+        if what == "claimed": issue["assignee"] = "someone"
+        elif what == "rerated": issue["priority"] = 1
+        elif what == "labelled": issue["labels"] = issue.get("labels", []) + ["needs-human"]
+        elif what == "changed": issue["updated_at"] = now
+        elif what == "commented": issue["comment_count"] += 1
+        elif what == "closed": issue["status"] = "closed"
+    print(json.dumps([issue])); sys.exit(0)
+if args[:1] == ["update"] and len(args) == 6 and args[2:4] == ["--status", "parked"] and args[4] == "--set-metadata":
+    bead = args[1]
+    if failing("update", bead):
+        die("Error: write failed")
+    if "parked" not in [e.split(":")[0] for e in db.get("status_custom", "").split(",")]:
+        die("Error: invalid status: parked")
+    issue = db["issues"][bead]
+    key, value = args[5].split("=", 1)
+    issue["status"] = "parked"; issue["updated_at"] = now
+    issue.setdefault("metadata", {})[key] = value
+    save(); sys.exit(0)
+if args[:1] == ["update"] and len(args) == 6 and args[2:] == ["--status", "open", "--unset-metadata", "parked"]:
+    bead = args[1]
+    if failing("update", bead):
+        die("Error: write failed")
+    issue = db["issues"][bead]
+    issue["status"] = "open"; issue["updated_at"] = now
+    issue.setdefault("metadata", {}).pop("parked", None)
+    save(); sys.exit(0)
+if args[:1] == ["update"] and len(args) == 4 and args[2] == "--priority":
+    bead = args[1]
+    if failing("rerate", bead):
+        die("Error: write failed")
+    issue = db["issues"][bead]
+    issue["priority"] = int(args[3]); issue["updated_at"] = now
+    save(); sys.exit(0)
+if args[:1] == ["update"] and len(args) == 3 and args[2] == "--claim":
+    bead = args[1]
+    issue = db["issues"][bead]
+    if failing("claim", bead):
+        die("Error: claim failed")
+    if issue["status"] != "open":
+        die(f"Error claiming {bead}: issue not claimable: status {issue['status']}")
+    issue["status"] = "in_progress"; issue["assignee"] = "me"; issue["updated_at"] = now
+    save(); sys.exit(0)
+if args[:1] == ["comment"] and len(args) == 3 and args[2] == "--stdin":
+    bead = args[1]
+    if failing("comment", bead):
+        die("Error: comment failed")
+    db["comments"].setdefault(bead, []).append({"created_at": now, "text": sys.stdin.read()})
+    save(); sys.exit(0)
+if args == ["config", "get", "status.custom", "--json"]:
+    if failing("config"):
+        die("Error: config unreadable")
+    print(json.dumps({"key": "status.custom", "schema_version": 1, "value": db.get("status_custom", "")})); sys.exit(0)
+if args[:3] == ["config", "set", "status.custom"] and len(args) == 4:
+    db["status_custom"] = args[3]
+    save(); sys.exit(0)
+sys.stderr.write("fake bd: call not modelled: " + " ".join(args) + "\n")
+sys.exit(64)
+FAKE
+chmod +x "$TMP/bin/bd"
+
+export BD_BIN="$TMP/bin/bd" FAKE_BD_DB="$TMP/db.json" FAKE_BD_CALLS="$TMP/calls.log"
+export BD_PARK_NOW=2026-11-30T12:00:00Z FAKE_BD_NOW=2026-11-30T12:00:00Z
+export BD_PARK_LOG="$TMP/park.log" BD_PARK_STALE_MARKER="$TMP/no-such-marker"
+# Never the real lock: an apply run here would make every sync on this machine stand down.
+export BD_PARK_SYNC_LOCK="$TMP/locks/beads-sync-test.lock" BD_PARK_LOCK_WAIT=0 BD_PARK_LOCK_POLL=1
+unset BEADS_DIR BD_PARK_DAYS BD_PARK_FRESH_DAYS BD_PARK_GATE_DAYS BD_PARK_GATE_FROM
+unset FAKE_BD_FAIL FAKE_BD_RACE FAKE_BD_GARBAGE
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+is() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "wanted [$2] got [$3]"; }
+has() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "missing: $2" ;; esac; }
+lacks() { case "$3" in *"$2"*) fail "$1" "should not contain: $2" ;; *) pass "$1" ;; esac; }
+field() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["issues"][sys.argv[2]]
+for k in sys.argv[3].split("."): v = (v or {}).get(k)
+print("" if v is None else v)' "$FAKE_BD_DB" "$1" "$2"; }
+status_of() { field "$1" status; }
+custom() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status_custom", ""))' "$FAKE_BD_DB"; }
+comments_of() { python3 -c 'import json,sys; sys.stdout.write("\n---\n".join(c["text"] for c in json.load(open(sys.argv[1]))["comments"].get(sys.argv[2], [])))' "$FAKE_BD_DB" "$1"; }
+writes() { grep -cE '^(update|comment|config set) ' "$FAKE_BD_CALLS" 2>/dev/null || true; }
+parked_ids() { python3 -c 'import json,sys; print(" ".join(sorted(i["id"] for i in json.load(open(sys.argv[1]))["issues"].values() if i["status"] == "parked")))' "$FAKE_BD_DB"; }
+
+# now is 2026-11-30 12:00, the window is 45 days, so the line is 2026-10-16 12:00.
+#
+# to be parked
+#   idle-p3        P3, nothing since August
+#   idle-p2        P2, last field change 2026-09-10
+#   at-line        P4, last change exactly 45 days ago
+#   verified-only  nothing since August but the verify stamp and its comment
+#   back-only      nothing since August but a "back from deferral" comment
+# to stay open
+#   inside     one second inside the window        p1        P1
+#   owned      has an owner                        human     needs-human
+#   pr-desc    a pull request in the description   pr-note   a pull request in a comment
+#   epic, decision                                 waiting   blocked by a live bead
+#   spoke      a person commented on 2026-11-10    stamped-and-changed  a field changed on the stamp's day
+#   recent     changed yesterday (also what makes this copy of the tracker fresh)
+# not open, so not the rule's business
+#   working    in_progress, idle since August
+seed() {
+    : > "$FAKE_BD_CALLS"; rm -f "$BD_PARK_LOG"
+    python3 - "$FAKE_BD_DB" "${1-in_review:wip,parked:frozen}" <<'PY'
+import json, sys
+OLD = "2026-08-01T09:00:00Z"
+def bead(i, priority=3, status="open", updated=OLD, **more):
+    d = {"id": i, "status": status, "priority": priority, "issue_type": "task", "assignee": "",
+         "title": f"title of {i}", "created_at": OLD, "updated_at": updated, "labels": [], "description": "found it"}
+    d.update(more)
+    return d
+issues = [
+    bead("idle-p3"),
+    bead("idle-p2", 2, updated="2026-09-10T09:00:00Z"),
+    bead("at-line", 4, updated="2026-10-16T12:00:00Z"),
+    bead("verified-only", updated="2026-11-20T01:30:00Z", metadata={"verified": "2026-11-20"},
+         last_event="2026-08-05T10:00:00Z"),
+    bead("back-only"),
+    bead("inside", updated="2026-10-16T12:00:01Z"),
+    bead("p1", 1),
+    bead("owned", assignee="someone"),
+    bead("human", labels=["needs-human", "area:ops"]),
+    bead("pr-desc", description="see https://github.com/acme/api/pull/5240 for the first half"),
+    bead("pr-note"),
+    bead("epic", issue_type="epic"),
+    bead("decision", issue_type="decision"),
+    bead("waiting"),
+    bead("spoke"),
+    bead("stamped-and-changed", updated="2026-11-20T01:30:00Z", metadata={"verified": "2026-11-20"},
+         last_event="2026-11-20T09:00:00Z"),
+    bead("recent", updated="2026-11-29T09:00:00Z"),
+    bead("working", status="in_progress", assignee="someone"),
+]
+comments = {
+    "verified-only": [{"created_at": "2026-11-20T01:29:00Z", "text": "verify 2026-11-20 VALID: still there at x.go:10"}],
+    "back-only": [{"created_at": "2026-11-15T08:00:00Z", "text": "back from deferral 2026-11-15: this bead was deferred until 2026-11-14, that date has passed, and it is open again."}],
+    "pr-note": [{"created_at": "2026-08-02T08:00:00Z", "text": "PR: https://github.com/acme/worker/pull/12"}],
+    "spoke": [{"created_at": "2026-11-10T08:00:00Z", "text": "Seen again 2026-11-10 in production"}],
+}
+json.dump({"issues": {i["id"]: i for i in issues}, "comments": comments, "waiting": ["waiting"],
+           "status_custom": sys.argv[2]}, open(sys.argv[1], "w"))
+PY
+}
+TO_PARK="at-line back-only idle-p2 idle-p3 verified-only"
+
+echo "test-bd-park"
+
+# --- dry run ----------------------------------------------------------------
+seed
+out=$("$PARK" 2>&1); rc=$?
+is "a dry run that finds idle beads exits 3" 3 "$rc"
+has "it says how many, by priority" "5 open beads would be parked (P2 1, P3 3, P4 1)" "$out"
+has "it names a bead and since when it is idle" "park: idle-p2  P2  idle since 2026-09-10  title of idle-p2" "$out"
+has "a bead touched only by a verify check is idle since its last real change" "park: verified-only  P3  idle since 2026-08-05" "$out"
+has "it says why the others stay open" "staying open:" "$out"
+has "an owner keeps a bead open" "1 has an owner" "$out"
+has "so does P0 or P1" "1 P0 or P1" "$out"
+has "so does needs-human" "1 waits on a person (needs-human)" "$out"
+has "so does a pull request, in the description or in a comment" "2 names a pull request" "$out"
+has "so does being an epic or a decision" "2 an epic or a decision" "$out"
+has "so does waiting on a live bead" "1 waits on a bead that is still live" "$out"
+has "so does activity inside the window" "4 worked on inside the window" "$out"
+is "a dry run writes nothing" 0 "$(writes)"
+is "and parks nothing" "" "$(parked_ids)"
+is "the longest idle comes first" "back-only" "$(printf '%s\n' "$out" | sed -n 2p | awk '{print $2}')"
+is "every read is a select" 0 "$(grep '^sql ' "$FAKE_BD_CALLS" | grep -cv '^sql select ' || true)"
+is "and no read carries a write" 0 "$(grep '^sql ' "$FAKE_BD_CALLS" | grep -ciE '(insert|update|delete|replace|drop|alter) ' || true)"
+
+# --- apply ------------------------------------------------------------------
+seed
+out=$("$PARK" --apply 2>&1); rc=$?
+is "an apply run that parks everything exits 0" 0 "$rc"
+is "exactly the idle beads are parked" "$TO_PARK" "$(parked_ids)"
+has "the summary counts them" "parked 5 of 5 idle for 45 days (P2 1, P3 3, P4 1), brought back 0 of 0" "$out"
+is "a parked bead carries the day it was parked" 2026-11-30 "$(field idle-p3 metadata.parked)"
+c=$(comments_of idle-p2)
+has "the comment says when and why" "parked 2026-11-30: nobody took this bead in 45 days. It was last worked on 2026-09-10" "$c"
+has "it says parked is not a verdict" "It does not mean wrong: nobody checked it before parking it." "$c"
+has "it says how to take it" "Take it: bd-park --take idle-p2" "$c"
+has "and how it comes back" "comes back by itself when someone comments on it" "$c"
+lacks "the comment has no angle brackets (bd show drops them)" "<" "$c"
+is "the bead in progress is untouched" in_progress "$(status_of working)"
+is "the bead inside the window is untouched" open "$(status_of inside)"
+has "the log has the run" "parked 5 of 5 idle for 45 days" "$(cat "$BD_PARK_LOG")"
+has "and the ids" "parked: back-only idle-p3" "$(cat "$BD_PARK_LOG")"
+
+: > "$FAKE_BD_CALLS"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "a second run has nothing to do" 0 "$rc"
+is "and writes nothing: its own comment and its own write are not activity" 0 "$(writes)"
+has "and says so" "nothing to do" "$out"
+out=$("$PARK" --apply --quiet 2>&1)
+is "--quiet prints nothing when nothing moved" "" "$out"
+
+# --- a bead somebody touched after the list was read ------------------------
+for what in claimed rerated labelled changed commented closed; do
+    seed
+    out=$(FAKE_BD_RACE="idle-p3:$what" "$PARK" --apply 2>&1); rc=$?
+    is "a bead $what after the list was read is not parked" open "$(status_of idle-p3)"
+    has "and the run says it skipped it ($what)" "skipped idle-p3:" "$out"
+    is "and still parks the others ($what)" "at-line back-only idle-p2 verified-only" "$(parked_ids)"
+done
+
+# --- failures ---------------------------------------------------------------
+seed
+out=$(FAKE_BD_FAIL=update:idle-p2 "$PARK" --apply 2>&1); rc=$?
+is "one failed write exits 4" 4 "$rc"
+is "the bead whose write failed is still open" open "$(status_of idle-p2)"
+has "and is reported as failed, not parked" "FAILED idle-p2: it is still open" "$out"
+is "the others are parked" "at-line back-only idle-p3 verified-only" "$(parked_ids)"
+is "a bead that was not parked gets no comment" "" "$(comments_of idle-p2)"
+
+seed
+out=$(FAKE_BD_FAIL=comment:idle-p2 "$PARK" --apply 2>&1); rc=$?
+is "a failed comment exits 4" 4 "$rc"
+is "the bead is parked all the same" parked "$(status_of idle-p2)"
+has "and the run says the comment is missing" "FAILED idle-p2: it is parked, but the comment was not written" "$out"
+
+seed
+out=$(FAKE_BD_FAIL=sql "$PARK" --apply 2>&1); rc=$?
+is "a tracker that cannot be read exits 1" 1 "$rc"
+has "and says nothing changed" "could not read the tracker, nothing changed" "$out"
+is "and writes nothing" 0 "$(writes)"
+seed
+out=$(FAKE_BD_GARBAGE=1 "$PARK" --apply 2>&1); rc=$?
+is "an answer that is not JSON exits 1" 1 "$rc"
+is "and writes nothing either" 0 "$(writes)"
+
+# --- limit and window -------------------------------------------------------
+seed
+out=$("$PARK" --apply --limit 2 2>&1); rc=$?
+is "--limit 2 exits 0" 0 "$rc"
+is "it parks the two idle for longest" "back-only idle-p3" "$(parked_ids)"
+# p1 is the fixture's idle P1: the priority clock re-rates it in the same run.
+has "and says how many are left" "parked 2 of 5 idle for 45 days (P3 2), brought back 0 of 0, re-rated 1 of 1 to P2 (P1 1), 3 left for a later run" "$out"
+
+seed
+out=$("$PARK" --apply --days 60 2>&1)
+is "--days 60 leaves out what was touched inside 60 days" "back-only idle-p2 idle-p3 verified-only" "$(parked_ids)"
+seed
+out=$(BD_PARK_DAYS=100 "$PARK" --apply 2>&1)
+is "BD_PARK_DAYS sets the window too" "back-only idle-p3 verified-only" "$(parked_ids)"
+
+# --- a stale copy of the tracker --------------------------------------------
+seed
+touch "$TMP/stale-marker"
+out=$(BD_PARK_STALE_MARKER="$TMP/stale-marker" "$PARK" --apply 2>&1); rc=$?
+is "the sync hook's cannot-sync marker refuses --apply" 5 "$rc"
+has "and says why" "refusing to write, the sync hook says this machine cannot sync" "$out"
+is "and writes nothing" 0 "$(writes)"
+BD_PARK_STALE_MARKER="$TMP/stale-marker" "$PARK" >/dev/null 2>&1
+is "a dry run still works with the marker there" 3 "$?"
+
+seed
+out=$(BD_PARK_NOW=2027-03-01T12:00:00Z "$PARK" --apply 2>&1); rc=$?
+is "a tracker where nothing changed for days refuses --apply" 5 "$rc"
+has "and names the last change" "no open bead changed since 2026-11-29" "$out"
+is "and parks nothing, where a wrong clock would have parked everything" "" "$(parked_ids)"
+out=$(BD_PARK_NOW=2026-12-02T09:00:00Z "$PARK" --apply 2>&1); rc=$?
+is "three days without a change is still fresh" 0 "$rc"
+seed
+out=$(BD_PARK_NOW=2026-12-02T09:00:01Z "$PARK" --apply 2>&1); rc=$?
+is "and one second more is not" 5 "$rc"
+
+# --- the status -------------------------------------------------------------
+# bd-park never writes the list: a bd config set leaves the config table
+# uncommitted and bd then refuses every pull.
+seed "in_review:wip"
+out=$("$PARK" 2>&1); rc=$?
+is "a dry run still lists what would move" 3 "$rc"
+has "and says the status is missing" "the parked status is not on this tracker (status.custom is in_review:wip)" "$out"
+has "and that it arrives with the next pull" "it arrives with the next pull" "$out"
+is "and does not add it" "in_review:wip" "$(custom)"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "--apply refuses on a tracker without the status" 5 "$rc"
+has "it names the guide and the full list to set" 'follow SETUP.md "Adding a custom status" with the list in_review:wip,parked:frozen' "$out"
+is "it does not write the list itself" "in_review:wip" "$(custom)"
+is "and writes nothing at all" 0 "$(writes)"
+is "and parks nothing" "" "$(parked_ids)"
+seed ""
+out=$("$PARK" --apply 2>&1); rc=$?
+is "an empty list is refused the same way" 5 "$rc"
+has "and named as empty" "status.custom is empty" "$out"
+seed
+"$PARK" --apply >/dev/null 2>&1
+is "no run ever calls bd config set" 0 "$(grep -c '^config set' "$FAKE_BD_CALLS" || true)"
+seed
+out=$(FAKE_BD_FAIL=config "$PARK" --apply 2>&1); rc=$?
+is "an unreadable setting exits 1" 1 "$rc"
+is "and writes nothing" 0 "$(writes)"
+
+# --- coming back ------------------------------------------------------------
+# All parked on 2026-11-01 by this script.
+#   answered   a person commented on 2026-11-20         -> open
+#   checked    only a verify verdict since               -> stays parked
+#   earlier    a person commented BEFORE it was parked   -> stays parked
+#   urgent     rated P1 since                            -> open
+#   given      has an owner since                        -> open
+#   asked      labelled needs-human since                -> open
+#   by-hand    parked by hand, no comment, nothing since -> stays parked
+seed_parked() {
+    : > "$FAKE_BD_CALLS"; rm -f "$BD_PARK_LOG"
+    python3 - "$FAKE_BD_DB" <<'PY'
+import json, sys
+def bead(i, priority=3, **more):
+    d = {"id": i, "status": "parked", "priority": priority, "issue_type": "task", "assignee": "",
+         "title": f"title of {i}", "created_at": "2026-08-01T09:00:00Z", "updated_at": "2026-11-01T05:10:00Z",
+         "labels": [], "description": "found it", "metadata": {"parked": "2026-11-01"}}
+    d.update(more)
+    return d
+PARKED = {"created_at": "2026-11-01T05:10:00Z", "text": "parked 2026-11-01: nobody took this bead in 45 days."}
+issues = [bead("answered"), bead("checked"), bead("earlier"), bead("urgent", 1), bead("given", assignee="someone"),
+          bead("asked", labels=["needs-human"]), bead("by-hand"),
+          bead("fresh", status="open", updated_at="2026-11-29T09:00:00Z", metadata={})]
+comments = {i["id"]: [dict(PARKED)] for i in issues if i["id"] not in ("by-hand", "fresh")}
+comments["answered"].append({"created_at": "2026-11-20T10:00:00Z", "text": "Seen again 2026-11-20 in production"})
+comments["checked"].append({"created_at": "2026-11-20T10:00:00Z", "text": "verify 2026-11-20 VALID: still there"})
+comments["earlier"].insert(0, {"created_at": "2026-10-30T10:00:00Z", "text": "Seen again 2026-10-30"})
+json.dump({"issues": {i["id"]: i for i in issues}, "comments": comments, "waiting": [],
+           "status_custom": "in_review:wip,parked:frozen"}, open(sys.argv[1], "w"))
+PY
+}
+seed_parked
+out=$("$PARK" 2>&1); rc=$?
+is "a dry run that finds beads to bring back exits 3" 3 "$rc"
+has "it counts them" "0 open beads would be parked and 4 parked beads would come back" "$out"
+has "it says why" "back: answered  P3  someone commented on it on 2026-11-20" "$out"
+is "and writes nothing" 0 "$(writes)"
+
+seed_parked
+out=$("$PARK" --apply 2>&1); rc=$?
+is "bringing them back exits 0" 0 "$rc"
+is "a bead a person commented on is open again" open "$(status_of answered)"
+is "a bead rated P1 is open again" open "$(status_of urgent)"
+is "a bead given an owner is open again" open "$(status_of given)"
+is "a bead labelled needs-human is open again" open "$(status_of asked)"
+is "a verify verdict does not bring a bead back" parked "$(status_of checked)"
+is "a comment from before it was parked does not either" parked "$(status_of earlier)"
+is "a bead parked by hand stays parked" parked "$(status_of by-hand)"
+is "the day it was parked is cleared" "" "$(field answered metadata.parked)"
+c=$(comments_of answered)
+has "the comment says why it is back" "back from parked 2026-11-30: someone commented on it on 2026-11-20. It is open again." "$c"
+has "and what happens next" "it is parked again after 45 days without activity" "$c"
+has "the summary counts them" "parked 0 of 0 idle for 45 days, brought back 4 of 4" "$out"
+: > "$FAKE_BD_CALLS"
+"$PARK" --apply >/dev/null 2>&1
+is "a bead that came back is not parked again by the next run" open "$(status_of answered)"
+is "and the next run writes nothing" 0 "$(writes)"
+
+seed_parked
+out=$(FAKE_BD_RACE=answered:closed "$PARK" --apply 2>&1)
+is "a parked bead closed after the list was read is not reopened" parked "$(status_of answered)"
+has "and the run says so" "skipped answered: it is closed now" "$out"
+
+# --- take -------------------------------------------------------------------
+seed_parked
+out=$("$PARK" --take checked 2>&1); rc=$?
+is "--take exits 0" 0 "$rc"
+is "the bead is claimed" in_progress "$(status_of checked)"
+is "by the caller" me "$(field checked assignee)"
+is "and no longer carries the parked day" "" "$(field checked metadata.parked)"
+has "it says what to read first" "checked is open again and claimed. Read it first: bd-brief checked" "$out"
+: > "$FAKE_BD_CALLS"
+out=$("$PARK" --take fresh 2>&1); rc=$?
+is "--take on a bead that is not parked is refused" 2 "$rc"
+has "and points at the ordinary claim" "fresh is open, not parked. Claim it with: bd update fresh --claim" "$out"
+is "and writes nothing" 0 "$(writes)"
+seed_parked
+out=$(FAKE_BD_FAIL=claim:checked "$PARK" --take checked 2>&1); rc=$?
+is "a claim that fails exits 4" 4 "$rc"
+has "and says the bead is open but not claimed" "checked is open again, but the claim failed" "$out"
+"$PARK" --take >/dev/null 2>&1; is "--take with no id is refused" 2 "$?"
+
+# --- the gate at filing ------------------------------------------------------
+# now is 2026-11-30 12:00 and the gate covers beads filed from 2026-11-01, so a
+# bead filed before 2026-11-23 12:00 is past its 7 days.
+# to be parked by the gate
+#   new-untaken   filed 2026-11-20, nobody took it
+#   new-orphan    filed 2026-11-20, child of an epic nobody is working
+#   at-gate-line  filed exactly 7 days ago
+# to stay open
+#   new-young     filed 3 days ago               new-owned    has an owner
+#   new-p1        P1                             new-pr       names a pull request
+#   new-child     child of an epic in progress   new-claimed  child of an epic that has an owner
+#   new-sibling   its parent has another child in review
+#   new-back      came back from parked on 2026-11-29
+#   before-gate   filed 2026-10-25, before the gate's start: the 45-day window only
+seed_gate() {
+    seed
+    python3 - "$FAKE_BD_DB" <<'PY'
+import json, sys
+db = json.load(open(sys.argv[1]))
+FILED = "2026-11-20T09:00:00Z"
+def bead(i, priority=3, status="open", created=FILED, **more):
+    d = {"id": i, "status": status, "priority": priority, "issue_type": "task", "assignee": "",
+         "title": f"title of {i}", "created_at": created, "updated_at": created, "labels": [],
+         "description": "found it"}
+    d.update(more)
+    return d
+for b in [
+    bead("new-untaken"), bead("new-orphan", 2), bead("at-gate-line", created="2026-11-23T12:00:00Z"),
+    bead("new-young", created="2026-11-27T12:00:00Z"), bead("new-owned", assignee="someone"), bead("new-p1", 1),
+    bead("new-pr", description="half of it is in https://github.com/acme/api/pull/6000"),
+    bead("new-child"), bead("new-claimed"), bead("new-sibling"), bead("new-back"),
+    bead("before-gate", created="2026-10-25T09:00:00Z"),
+    bead("epic-worked", issue_type="epic", status="in_progress", assignee="someone"),
+    bead("epic-owned", issue_type="epic", assignee="someone"),
+    bead("epic-idle", issue_type="epic"), bead("epic-quiet", issue_type="epic"),
+    bead("sibling-in-review", status="in_review", assignee="someone"),
+]:
+    db["issues"][b["id"]] = b
+db["parents"] = {"new-child": "epic-worked", "new-claimed": "epic-owned", "new-orphan": "epic-idle",
+                 "new-sibling": "epic-quiet", "sibling-in-review": "epic-quiet"}
+db["comments"]["new-back"] = [
+    {"created_at": "2026-11-28T05:10:00Z", "text": "parked 2026-11-28: filed on 2026-11-20 and not taken in 7 days."},
+    {"created_at": "2026-11-28T14:00:00Z", "text": "Seen again in production today"},
+    {"created_at": "2026-11-29T05:10:00Z", "text": "back from parked 2026-11-29: someone commented on it on 2026-11-28. It is open again."},
+]
+json.dump(db, open(sys.argv[1], "w"))
+PY
+}
+GATE_PARK="at-gate-line new-orphan new-untaken"
+
+seed_gate
+out=$("$PARK" --all 2>&1); rc=$?
+has "with the gate's start date still ahead, a new bead nobody took stays open" "5 open beads would be parked" "$out"
+lacks "and is not listed" "new-untaken" "$out"
+
+seed_gate
+out=$(BD_PARK_GATE_FROM=2026-11-01 "$PARK" --all 2>&1); rc=$?
+is "a dry run with the gate on exits 3" 3 "$rc"
+has "it counts the gate's beads with the idle ones" "8 open beads would be parked (P2 2, P3 5, P4 1)" "$out"
+has "and says which rule moved how many" "of those: 5 idle for 45 days, 3 not taken 7 days after filing" "$out"
+has "a new bead nobody took is listed with its filing day" "park: new-untaken  P3  filed 2026-11-20, not taken" "$out"
+has "an idle bead keeps its own wording" "park: idle-p2  P2  idle since 2026-09-10" "$out"
+has "a bead filed inside the week stays open, and the run says why" "1 filed less than 7 days ago" "$out"
+has "so do the children of something being worked" "3 a child of something being worked" "$out"
+has "an owner still keeps a new bead open" "2 has an owner" "$out"
+has "and P0 or P1" "2 P0 or P1" "$out"
+has "and a pull request" "3 names a pull request" "$out"
+lacks "a bead that came back from parked is not the gate's" "park: new-back" "$out"
+lacks "a bead filed before the gate's start date is not either" "park: before-gate" "$out"
+is "a dry run writes nothing" 0 "$(writes)"
+
+seed_gate
+out=$(BD_PARK_GATE_FROM=2026-11-01 "$PARK" --apply 2>&1); rc=$?
+is "an apply run with the gate on exits 0" 0 "$rc"
+is "the idle beads and the gate's beads are parked, and nothing else" "$(printf '%s\n' $TO_PARK $GATE_PARK | sort | tr '\n' ' ' | sed 's/ $//')" "$(parked_ids)"
+has "the summary names both rules" "parked 8 of 8: 5 idle for 45 days, 3 not taken 7 days after filing (P2 2, P3 5, P4 1)" "$out"
+c=$(comments_of new-untaken)
+has "the gate's comment says when it was filed" "parked 2026-11-30: filed on 2026-11-20 and not taken in 7 days." "$c"
+has "and states the rule" "A new bead stays open only when it has an owner, is P0 or P1, or is a child of something being worked." "$c"
+has "and that parked is not a verdict" "It does not mean wrong: nobody checked it before parking it." "$c"
+has "and how to take it" "Take it: bd-park --take new-untaken" "$c"
+lacks "it does not claim 45 idle days" "nobody took this bead in 45 days" "$c"
+has "an idle bead keeps the idle comment" "nobody took this bead in 45 days" "$(comments_of idle-p3)"
+is "a child of an epic in progress is open" open "$(status_of new-child)"
+is "a child of an epic that has an owner is open" open "$(status_of new-claimed)"
+is "a bead whose parent has another child in review is open" open "$(status_of new-sibling)"
+is "a child of an epic nobody is working is parked" parked "$(status_of new-orphan)"
+is "a bead exactly 7 days old is parked" parked "$(status_of at-gate-line)"
+is "a bead 3 days old is open" open "$(status_of new-young)"
+is "a bead that came back from parked is open" open "$(status_of new-back)"
+is "a bead from before the start date is open" open "$(status_of before-gate)"
+: > "$FAKE_BD_CALLS"
+BD_PARK_GATE_FROM=2026-11-01 "$PARK" --apply >/dev/null 2>&1
+is "a second run with the gate on writes nothing" 0 "$(writes)"
+
+# A person answers a bead the gate parked: it comes back, and the gate leaves it alone.
+python3 - "$FAKE_BD_DB" <<'PY'
+import json, sys
+db = json.load(open(sys.argv[1]))
+db["comments"]["new-untaken"].append({"created_at": "2026-11-30T12:30:00Z", "text": "This bit us again today"})
+json.dump(db, open(sys.argv[1], "w"))
+PY
+BD_PARK_NOW=2026-11-30T13:00:00Z BD_PARK_GATE_FROM=2026-11-01 "$PARK" --apply >/dev/null 2>&1
+is "a comment brings a bead the gate parked back" open "$(status_of new-untaken)"
+: > "$FAKE_BD_CALLS"
+BD_PARK_NOW=2026-12-01T05:10:00Z FAKE_BD_NOW=2026-12-01T05:10:00Z BD_PARK_GATE_FROM=2026-11-01 "$PARK" --apply >/dev/null 2>&1
+is "and the gate does not park it again" open "$(status_of new-untaken)"
+is "the run after writes nothing" 0 "$(writes)"
+
+seed_gate
+BD_PARK_GATE_FROM=2026-11-01 BD_PARK_GATE_DAYS=14 "$PARK" --apply >/dev/null 2>&1
+is "BD_PARK_GATE_DAYS=14 leaves a bead filed 10 days ago open" open "$(status_of new-untaken)"
+seed_gate
+BD_PARK_GATE_FROM=2026-11-01 BD_PARK_GATE_DAYS=2 "$PARK" --apply >/dev/null 2>&1
+is "BD_PARK_GATE_DAYS=2 parks a bead filed 3 days ago" parked "$(status_of new-young)"
+seed_gate
+BD_PARK_GATE_FROM=off "$PARK" --apply >/dev/null 2>&1
+is "BD_PARK_GATE_FROM=off parks only the idle beads" "$TO_PARK" "$(parked_ids)"
+seed_gate
+out=$(BD_PARK_GATE_FROM=2026-11-01 FAKE_BD_RACE=new-untaken:claimed "$PARK" --apply 2>&1)
+is "a new bead claimed after the list was read is not parked" open "$(status_of new-untaken)"
+has "and the run says it skipped it" "skipped new-untaken: it has an owner now" "$out"
+
+# --- the sync hook's lock ---------------------------------------------------
+# A pull cannot merge while a write is uncommitted, so a run that writes for
+# minutes fails every sync that starts meanwhile. The fake bd
+# notes, for each write, who held the lock at that moment.
+LOCK="$BD_PARK_SYNC_LOCK"
+gone() { [ -e "$LOCK" ] && fail "$1" "the lock is still there" || pass "$1"; }
+seed
+export FAKE_BD_LOCK_SEEN="$TMP/lock-seen.log"; : > "$FAKE_BD_LOCK_SEEN"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "an apply run exits 0" 0 "$rc"
+is "every write was made while this run held the sync lock" "held-by-the-run" "$(sort -u "$FAKE_BD_LOCK_SEEN" | tr '\n' ' ' | sed 's/ $//')"
+is "all twelve of them, two for each bead: five parked, one re-rated by the clock" 12 "$(wc -l < "$FAKE_BD_LOCK_SEEN" | tr -d ' ')"
+gone "and the lock is given back after the run"
+unset FAKE_BD_LOCK_SEEN
+
+seed
+FAKE_BD_FAIL=update:idle-p3 "$PARK" --apply >/dev/null 2>&1
+gone "a run with a failed write gives the lock back too"
+
+"$PARK" --apply >/dev/null 2>&1
+out=$(BD_PARK_SYNC_LOCK=/dev/null/lock "$PARK" --apply 2>&1); rc=$?
+is "a run with nothing to write does not need the lock" 0 "$rc"
+seed
+out=$(BD_PARK_SYNC_LOCK=/dev/null/lock "$PARK" --apply 2>&1); rc=$?
+is "a lock that cannot be taken refuses --apply" 5 "$rc"
+has "and says which" "refusing to write, the sync lock /dev/null/lock cannot be taken" "$out"
+is "and writes nothing" 0 "$(writes)"
+BD_PARK_SYNC_LOCK=/dev/null/lock "$PARK" >/dev/null 2>&1
+is "a dry run does not need the lock" 3 "$?"
+
+seed
+mkdir -p "$LOCK"; echo $$ > "$LOCK/pid"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "a lock held by a running sync refuses --apply once the wait is over" 5 "$rc"
+has "and names the holder" "refusing to write, a tracker sync holds the lock ($LOCK, pid $$) and did not release it in 0 seconds" "$out"
+is "it writes nothing" 0 "$(writes)"
+is "and leaves the lock with its owner" "$$" "$(cat "$LOCK/pid" 2>/dev/null)"
+has "the log has the refusal" "REFUSED: a tracker sync holds the lock" "$(cat "$BD_PARK_LOG")"
+rm -rf "$LOCK"
+"$PARK" --apply >/dev/null 2>&1
+mkdir -p "$LOCK"; echo $$ > "$LOCK/pid"
+"$PARK" --apply >/dev/null 2>&1
+is "a run with nothing to write exits 0 while a sync holds the lock" 0 "$?"
+is "and does not give that sync's lock back for it" "$$" "$(cat "$LOCK/pid" 2>/dev/null)"
+rm -rf "$LOCK"
+
+seed
+mkdir -p "$LOCK"; echo $$ > "$LOCK/pid"
+( perl -e 'select(undef,undef,undef,1.5)'; rm -f "$LOCK/pid"; rmdir "$LOCK" ) &
+out=$(BD_PARK_LOCK_WAIT=30 BD_PARK_LOCK_POLL=1 "$PARK" --apply 2>&1); rc=$?
+wait
+is "a run that waits gets the lock when the sync ends" 0 "$rc"
+has "it says it is waiting" "a tracker sync holds the lock, waiting up to 30 seconds for it" "$out"
+is "and then parks" "$TO_PARK" "$(parked_ids)"
+gone "and gives the lock back"
+
+seed
+( : ) & dead=$!; wait "$dead"
+mkdir -p "$LOCK"; echo "$dead" > "$LOCK/pid"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "a lock whose owner is gone is taken over" 0 "$rc"
+is "and the run parks" "$TO_PARK" "$(parked_ids)"
+gone "and gives the lock back"
+
+seed
+mkdir -p "$LOCK"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "a lock with no owner recorded is not taken" 5 "$rc"
+has "and says so" "no owner recorded" "$out"
+is "it writes nothing" 0 "$(writes)"
+[ -d "$LOCK" ] && pass "and the lock is left as it was" || fail "and the lock is left as it was" "it is gone"
+rmdir "$LOCK"
+
+# --- usage ------------------------------------------------------------------
+seed
+BD_PARK_GATE_DAYS=0 "$PARK" >/dev/null 2>&1; is "a BD_PARK_GATE_DAYS of 0 is refused" 2 "$?"
+BD_PARK_GATE_FROM=december "$PARK" >/dev/null 2>&1; is "a BD_PARK_GATE_FROM that is not a day is refused" 2 "$?"
+"$PARK" --limit 0 >/dev/null 2>&1; is "--limit 0 is refused" 2 "$?"
+"$PARK" --days >/dev/null 2>&1; is "--days with no number is refused" 2 "$?"
+"$PARK" --nonsense >/dev/null 2>&1; is "an unknown argument is refused" 2 "$?"
+BD_PARK_DAYS=soon "$PARK" >/dev/null 2>&1; is "a BD_PARK_DAYS that is not a number is refused" 2 "$?"
+is "a refused call reads nothing" 0 "$(wc -l < "$FAKE_BD_CALLS" | tr -d ' ')"
+out=$(BD_BIN="$TMP/bin/no-such-bd" "$PARK" --apply 2>&1); rc=$?
+is "a missing bd exits 1" 1 "$rc"
+has "and says so" "is not on PATH" "$out"
+out=$("$PARK" --help 2>&1)
+has "--help prints the header" "bd-park --take" "$out"
+
+
+# --- the priority clock ------------------------------------------
+# now is 2026-11-30 12:00 and the clock is 14 days, so its line is 2026-11-16 12:00.
+#   stale-p1     P1, no owner, idle since August          re-rated to P2
+#   stale-p0     P0, the same                             re-rated to P2
+#   young-p1     P1, changed 2026-11-20                   keeps P1 (inside the clock)
+#   owned-p1     P1 with an owner                         keeps P1
+#   human-p1     P1, needs-human                          keeps P1
+#   pr-p1        P1 naming a pull request                 keeps P1
+#   waiting-p1   P1 waiting on a live bead                keeps P1
+#   epic-p1      a P1 epic                                keeps P1
+#   kid-p1       P1 child of a bead in progress           keeps P1
+#   fire-p1      P1, labelled incident, idle              keeps P1, flagged for a person
+#   fire-flagged P1, incident, flagged 2026-11-25         keeps P1, not flagged again
+#   sec-p1       P1, labelled security, idle               keeps P1, flagged
+#   do-p1        P1 titled "HUMAN: rotate the token", idle keeps P1, flagged
+#   busy         the in-progress parent of kid-p1, and what keeps this copy fresh
+seed_clock() {
+    : > "$FAKE_BD_CALLS"; rm -f "$BD_PARK_LOG"
+    python3 - "$FAKE_BD_DB" <<'PY'
+import json, sys
+OLD = "2026-08-01T09:00:00Z"
+def bead(i, priority=1, status="open", updated=OLD, **more):
+    d = {"id": i, "status": status, "priority": priority, "issue_type": "bug", "assignee": "",
+         "title": f"title of {i}", "created_at": OLD, "updated_at": updated, "labels": [], "description": "found it"}
+    d.update(more)
+    return d
+issues = [
+    bead("stale-p1"), bead("stale-p0", 0),
+    bead("young-p1", updated="2026-11-20T09:00:00Z"),
+    bead("owned-p1", assignee="someone"),
+    bead("human-p1", labels=["needs-human"]),
+    bead("pr-p1", description="https://github.com/acme/api/pull/7"),
+    bead("waiting-p1"),
+    bead("epic-p1", issue_type="epic"),
+    bead("kid-p1"),
+    bead("fire-p1", labels=["incident"]),
+    bead("fire-flagged", labels=["incident"]),
+    bead("sec-p1", labels=["security", "area:api"]),
+    bead("do-p1", title="HUMAN: rotate the token committed in plaintext"),
+    bead("busy", 2, status="in_progress", assignee="someone", updated="2026-11-29T09:00:00Z"),
+    bead("fresh", 3, updated="2026-11-29T09:00:00Z"),
+]
+comments = {"fire-flagged": [{"created_at": "2026-11-25T05:10:00Z",
+                             "text": "priority clock 2026-11-25: nobody took this incident bead in 14 days"}]}
+json.dump({"issues": {i["id"]: i for i in issues}, "comments": comments, "waiting": ["waiting-p1"],
+           "parents": {"kid-p1": "busy"}, "status_custom": "in_review:wip,parked:frozen"},
+          open(sys.argv[1], "w"))
+PY
+}
+priority_of() { field "$1" priority; }
+
+echo "priority clock:"
+seed_clock
+out=$("$PARK" 2>&1); rc=$?
+is "a dry run the clock would act in exits 3" 3 "$rc"
+has "it counts the re-rates by priority, and the flags" "the priority clock would re-rate 2 P0/P1 beads to P2 (P0 1, P1 1) and flag 3 incident, security or human-action beads for a person" "$out"
+has "it names a bead it would re-rate" "re-rate: stale-p1  P1  idle since 2026-08-01  title of stale-p1" "$out"
+has "and the incident bead it would flag" "person decides: fire-p1  P1  an incident, idle since 2026-08-01" "$out"
+has "and the security finding" "person decides: sec-p1  P1  a security finding, idle since 2026-08-01" "$out"
+has "and the human action, known by its title" "person decides: do-p1  P1  a human action, idle since 2026-08-01  HUMAN: rotate the token" "$out"
+lacks "not the incident bead flagged five days ago" "person decides: fire-flagged" "$out"
+is "a dry run writes nothing" 0 "$(writes)"
+
+seed_clock
+out=$("$PARK" --apply 2>&1); rc=$?
+is "an apply run exits 0" 0 "$rc"
+is "the idle P1 is P2 now" 2 "$(priority_of stale-p1)"
+is "so is the idle P0" 2 "$(priority_of stale-p0)"
+for keep in young-p1 owned-p1 human-p1 pr-p1 waiting-p1 epic-p1 kid-p1 fire-p1 fire-flagged sec-p1 do-p1; do
+    is "$keep keeps its rating" 1 "$(priority_of "$keep")"
+done
+c=$(comments_of stale-p1)
+has "the comment says when, from what and to what" "re-rated 2026-11-30: P1 to P2. Nobody took this bead in 14 days: it was last worked on 2026-08-01" "$c"
+has "and how to put it back" "bd update stale-p1 --priority 1 --claim" "$c"
+has "the P0 is told how to go back to P0" "bd update stale-p0 --priority 0 --claim" "$(comments_of stale-p0)"
+lacks "the comment has no angle brackets (bd show drops them)" "<" "$c"
+has "the summary counts the re-rates" "re-rated 2 of 2 to P2 (P0 1, P1 1)" "$out"
+has "and the flags" "flagged 3 of 3 beads the clock does not lower for a person" "$out"
+has "the run names each flagged bead and what it is" "person decides: fire-p1  P1  an incident, idle since 2026-08-01" "$out"
+has "the security finding too" "person decides: sec-p1  P1  a security finding" "$out"
+has "the incident bead is told why it kept its rating" "priority clock 2026-11-30: nobody took this bead in 14 days. It is an incident, so the clock does not lower its priority: a person decides." "$(comments_of fire-p1)"
+has "so is the human action" "It is a human action, so the clock does not lower" "$(comments_of do-p1)"
+is "the bead flagged five days ago gets no second comment" 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["comments"]["fire-flagged"]))' "$FAKE_BD_DB")"
+has "the log names the re-rated beads" "re-rated: stale-p0 stale-p1" "$(cat "$BD_PARK_LOG")"
+has "and the flagged ones" "flagged: do-p1 fire-p1 sec-p1" "$(cat "$BD_PARK_LOG")"
+
+: > "$FAKE_BD_CALLS"
+out=$("$PARK" --apply 2>&1); rc=$?
+is "the next day there is nothing to do" 0 "$rc"
+is "it writes nothing: a re-rated P2 is not re-rated or parked, a flagged bead is not flagged again, and its own comments are not activity" 0 "$(writes)"
+
+: > "$FAKE_BD_CALLS"
+# Nothing in the fixture changed for 15 days, which the freshness guard reads as a stale copy.
+out=$(BD_PARK_NOW=2026-12-15T12:00:00Z FAKE_BD_NOW=2026-12-15T12:00:00Z BD_PARK_FRESH_DAYS=30 "$PARK" --apply 2>&1); rc=$?
+is "fifteen days later the run exits 0" 0 "$rc"
+has "fifteen days later the incident bead nobody took is flagged again" "person decides: fire-p1" "$out"
+has "and so is the one flagged on 2026-11-25" "person decides: fire-flagged" "$out"
+
+# The gate at filing would park a re-rated bead the next day (it was filed long ago and
+# nobody took it). It must not: the clock promises it a whole 45-day window at P2.
+out=$(BD_PARK_GATE_FROM=2026-07-01 "$PARK" --all 2>&1); rc=$?
+has "with the gate on, it parks an untaken bead filed after the gate's start" "park: fresh  P3  filed 2026-08-01, not taken" "$out"
+lacks "but not the P1 the clock took down to P2" "park: stale-p1" "$out"
+lacks "nor the P0" "park: stale-p0" "$out"
+
+seed_clock
+out=$(FAKE_BD_FAIL=comment:fire-p1 "$PARK" --apply 2>&1); rc=$?
+is "a failed flag comment exits 4" 4 "$rc"
+has "and says the bead kept its priority without the comment" "FAILED fire-p1: it keeps its priority, but the comment flagging it was not written" "$out"
+is "the incident bead keeps its rating" 1 "$(priority_of fire-p1)"
+is "the re-rates are done all the same" 2 "$(priority_of stale-p1)"
+
+seed_clock
+out=$(FAKE_BD_RACE="stale-p1:claimed" "$PARK" --apply 2>&1); rc=$?
+is "a P1 claimed after the list was read keeps its rating" 1 "$(priority_of stale-p1)"
+has "and the run says it skipped it" "skipped stale-p1: it has an owner now" "$out"
+is "the P0 is still re-rated" 2 "$(priority_of stale-p0)"
+
+seed_clock
+out=$(FAKE_BD_FAIL=rerate:stale-p1 "$PARK" --apply 2>&1); rc=$?
+is "a failed re-rate exits 4" 4 "$rc"
+has "and is reported" "FAILED stale-p1: it is still P1" "$out"
+is "a bead whose re-rate failed gets no comment" "" "$(comments_of stale-p1)"
+
+seed_clock
+out=$(FAKE_BD_FAIL=comment:stale-p1 "$PARK" --apply 2>&1); rc=$?
+is "a failed re-rate comment exits 4" 4 "$rc"
+has "and says the bead is P2 without its comment" "FAILED stale-p1: it is P2 now, but the comment was not written" "$out"
+
+seed_clock
+out=$(BD_PARK_CLOCK_DAYS=off "$PARK" --apply 2>&1); rc=$?
+is "BD_PARK_CLOCK_DAYS=off switches the clock off" 1 "$(priority_of stale-p1)"
+is "and flags nothing" "" "$(comments_of fire-p1)"
+
+seed_clock
+out=$("$PARK" --apply --clock-days 200 2>&1); rc=$?
+is "--clock-days 200 leaves a P1 idle for 121 days alone" 1 "$(priority_of stale-p1)"
+out=$(BD_PARK_CLOCK_DAYS=0 "$PARK" 2>&1); rc=$?
+is "a clock of 0 days is a usage error" 2 "$rc"
+echo
+if [ "$FAILED" -gt 0 ]; then
+    echo "test-bd-park: $FAILED failed"
+    exit 1
+fi
+echo "test-bd-park: all passed"

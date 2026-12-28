@@ -97,6 +97,17 @@ if [ -n "$BEADS_REPO" ]; then
     pin_tracker_env "$BEADS_REPO"
 fi
 
+# The hook is the tracker's own machinery, not the worker. A session started
+# read-only (BD_READONLY=1, bd's worker-sandbox posture, for sessions that must
+# not write) restricts what the SESSION may write. Inherited here it makes bd
+# refuse this hook's own writes: the sweep's closes and the fork heal's imports
+# on bd 1.1.0, and the sync itself on any bd that gates the Dolt commands too.
+drop_session_posture() {
+    unset BD_READONLY
+    return 0
+}
+drop_session_posture
+
 WS_NAME=$(basename "$(dirname "$BEADS_REPO")")
 LOCK="$HOME/.claude/locks/beads-sync-$WS_NAME.lock"
 SYNCLOG="$HOME/.claude/logs/beads-sync.log"
@@ -109,6 +120,15 @@ SYNCLOG="$HOME/.claude/logs/beads-sync.log"
 # retry. bd-dup-check and the agent workflow rules read it.
 STALE_MARKER="$HOME/.claude/logs/beads-tracker-stale-$WS_NAME"
 OFFLINE_MARKER="$HOME/.claude/logs/beads-tracker-offline-$WS_NAME"
+
+# While this file exists, the last `git push` of the shared checkout failed.
+# Line 1 is the epoch of the first failure in the streak, line 2 the reason git
+# or GitHub gave at the latest one. Removed by the next push that succeeds.
+# bd-health reads it (check 13). It exists because this push used to run with
+# its output thrown away: from 2026-11-22 GitHub refused every export commit
+# (the issues file had passed its 100 MB limit) and for eight days nothing
+# said so.
+GIT_PUSH_MARKER="$HOME/.claude/logs/beads-git-push-failing-$WS_NAME"
 
 mkdir -p "$HOME/.claude/locks" "$HOME/.claude/logs"
 
@@ -297,6 +317,42 @@ push_is_rejected_nonff() {
     printf '%s' "$1" | grep -qiE 'non-fast-forward|fetch first|tip of your current branch is behind'
 }
 
+# A pull bd refuses because an internal config key is uncommitted.
+# `bd config set` of anything outside kv.* writes the
+# config table, bd's own commits leave that table out (GH#2455), and the
+# commit bd makes before a pull refuses to carry an internal key on its own.
+# So this machine stops receiving other machines' work, on every run, until
+# someone commits that row. Its pushes still go out, which is why nothing else
+# looks wrong. The message names `bd dolt commit` as the way out, and on bd
+# 1.1.0 in server mode that prints "Committed." and leaves config uncommitted:
+# this hook runs it before every pull and the refusal stayed, and the run of
+# 2026-11-30 16:42Z committed custom_statuses and not config. Seen that day:
+# `bd config set status.custom` at 16:28Z added the parked status, and both
+# pulls after it (16:48Z, 16:49Z) were refused until the row was committed by
+# hand at 16:54Z.
+#
+# The hook does not commit the row itself: an uncommitted config key is either
+# a change someone meant (publish it) or one they did not (revert it), and a
+# status list published by accident invalidates every bead in a status it
+# dropped. It says what happened, and where the two commands are.
+pull_refused_dirty_config() {
+    printf '%s' "$1" | grep -qiE 'refusing to auto-commit [0-9]+ dirty internal config key'
+}
+
+# The keys that refusal names, as bd printed them ("a, b").
+dirty_config_keys() {
+    printf '%s' "$1" | sed -n 's/.*dirty internal config key(s) before pull: \([^;]*\);.*/\1/p' | head -1
+}
+
+dirty_config_hint() {
+    _dc_keys=$(dirty_config_keys "$1")
+    printf '[%s] pull refused: uncommitted config key(s) %s - bd dolt commit does not clear this on bd 1.1.0; see SETUP.md "A pull refuses an uncommitted config key"\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "${_dc_keys:-(not named)}" >>"$SYNCLOG"
+    echo "WARNING: this machine has STOPPED syncing the tracker: a bd config set left the config key(s) ${_dc_keys:-(not named)} uncommitted, and bd will not pull over them."
+    echo "  bd dolt commit does NOT fix this on bd 1.1.0 (it prints Committed. and leaves the config table uncommitted)."
+    echo "  Repair, two local commands: $BEADS_REPO/SETUP.md \"A pull refuses an uncommitted config key\""
+}
+
 # --- git convergence of the shared checkout --------------------------------
 # The helpers below decide what the convergence at the bottom of this script
 # may throw away. They are functions for the same reason the rules above are:
@@ -408,6 +464,29 @@ unacknowledged_commits() {
 name_commits() {
     awk 'NF { n++; if (n <= 5) printf "%s%s", (n > 1 ? "; " : ""), $0 }
          END { if (n > 5) printf "; and %d more", n - 5 }'
+}
+
+# Why a `git push` was refused, as one line: the remote's own error lines when
+# it sent any (GitHub says why there, e.g. GH001 and the file), else git's own
+# `error:`/`!` lines, else its last line. Reads the push's output on stdin.
+git_push_reason() {
+    awk '
+        { sub(/[ \t\r]+$/, "") }
+        /^remote: error:/ { l = $0; sub(/^remote: error: */, "", l); if (l != "" && !(l in seen)) { seen[l] = 1; r = (r == "" ? l : r "; " l) } next }
+        /^ ! |^error: / { l = $0; sub(/^ +/, "", l); g = (g == "" ? l : g "; " l) }
+        NF { last = $0 }
+        END { out = (r != "" ? r : (g != "" ? g : last)); if (out == "") out = "no output from git"; print substr(out, 1, 500) }'
+}
+
+# Record a failed push of the checkout: one log line with the reason, and the
+# marker bd-health reads. The first failure's time is kept across later ones.
+note_git_push_failure() { # <output of the failed push>
+    _reason=$(printf '%s\n' "$1" | git_push_reason)
+    printf '[%s] git push of main FAILED in %s: %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$BEADS_REPO" "$_reason" >>"$SYNCLOG"
+    _first=$(sed -n 1p "$GIT_PUSH_MARKER" 2>/dev/null)
+    case "$_first" in ''|*[!0-9]*) _first=$(date +%s) ;; esac
+    printf '%s\n%s\n' "$_first" "$_reason" >"$GIT_PUSH_MARKER" 2>/dev/null
 }
 
 # Prints the records of the working tree's .beads/interactions.jsonl that
@@ -838,7 +917,9 @@ dolt_step "dolt commit" bd dolt commit
 pull_prev_failed=$sync_failed
 pull_prev_nonnetwork=$sync_nonnetwork_failure
 if ! dolt_step "dolt pull" bd dolt pull; then
-    if printf '%s' "$out" | grep -qiE 'conflict'; then
+    if pull_refused_dirty_config "$out"; then
+        dirty_config_hint "$out"
+    elif printf '%s' "$out" | grep -qiE 'conflict'; then
         if auto_resolve_conflicts; then
             sync_failed=$pull_prev_failed
             sync_nonnetwork_failure=$pull_prev_nonnetwork
@@ -850,10 +931,12 @@ fi
 # refs/dolt/data. Issues it never pushed reach this machine only as jsonl,
 # through the git convergence at the bottom of this script - and
 # bd-export-jsonl then refuses to overwrite them (correctly: they are the only
-# local copy). That refusal freezes the export, so the committed jsonl and the
-# GitHub issue view stop tracking reality until a human reconciles by hand.
-# Healed 2026-08-17, 2026-08-18 and 2026-08-19
-#; back within a day every time, because the mechanism that
+# local copy). That refusal freezes the export, so the local jsonl and whatever
+# reads it stop tracking reality until a human reconciles by hand. (Since the
+# jsonl stopped being committed no new record can arrive that way; a checkout
+# from before that still can hold some.)
+# Healed 2026-08-17, 2026-08-18 and 2026-08-19; back within a day every time,
+# because the mechanism that
 # produces it runs on every sync and the repair ran once. Merging those
 # records in here is the same repair, on the same schedule as the cause, so a
 # fork now costs one session instead of a day. Union merge only: it imports
@@ -1196,10 +1279,18 @@ maybe_gc() {
 }
 maybe_gc
 
-# Keep the passive jsonl export committed so the repo stays clean and the
-# GitHub view of issues stays fresh. The export is regenerated from the DB,
-# so on git divergence we converge to origin/main rather than fight it.
-# Remove everything below to opt out of auto git commits.
+# Publish this machine's interaction records, and keep the local export of the
+# issues fresh. On git divergence we converge to origin/main rather than fight
+# it. Remove everything below to opt out of auto git commits.
+#
+# .beads/issues.jsonl is NOT committed. It is a full export of
+# the database, rewritten on every sync, and it passed GitHub's 100 MB file
+# limit on 2026-11-22: from then on every push of an export commit was refused
+# (GH001), no machine published anything this hook commits, and the commits
+# that could not be pushed piled up as 100 MB loose blobs (32 GiB of .git on
+# one machine). The database is the truth and travels through refs/dolt/data.
+# The file stays on disk, ignored, for what reads it locally: bd-health's fork
+# check, bd-reconcile-fork, `bd-correct --queue`.
 [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "main" ] || exit 0
 
 # This is the one place a machine rewrites the file: bd's per-write export is off
@@ -1219,16 +1310,17 @@ if [ -x "$BEADS_REPO/scripts/bd-export-jsonl" ]; then
     if [ "$export_rc" -ne 0 ]; then
         printf '[%s] jsonl export (rc=%s) in %s:\n%s\n' \
             "$(date '+%Y-%m-%d %H:%M:%S')" "$export_rc" "$BEADS_REPO" "$export_out" >>"$SYNCLOG"
-        echo "WARNING: beads jsonl export did not run, the committed export stays as it was (see $SYNCLOG)"
+        echo "WARNING: beads jsonl export did not run, the local export stays as it was (see $SYNCLOG)"
     fi
 fi
 
-if ! git diff --quiet -- .beads/issues.jsonl .beads/interactions.jsonl 2>/dev/null; then
-    git add .beads/issues.jsonl .beads/interactions.jsonl 2>/dev/null
+if ! git diff --quiet -- .beads/interactions.jsonl 2>/dev/null; then
+    git add .beads/interactions.jsonl 2>/dev/null
     git commit -q -m "chore: sync issue export" >/dev/null 2>&1
 fi
 
 if git push -q origin main >/dev/null 2>&1; then
+    rm -f "$GIT_PUSH_MARKER"
     exit 0
 fi
 
@@ -1299,7 +1391,7 @@ dirty=$(git diff --name-only -- . \
 if [ -n "$dirty" ]; then
     printf '[%s] push rejected and the working tree has uncommitted changes outside the export (%s) in %s; not resetting.\n' \
         "$(date '+%Y-%m-%d %H:%M:%S')" "$(printf '%s' "$dirty" | tr '\n' ' ')" "$BEADS_REPO" >>"$SYNCLOG"
-    echo "WARNING: beads repo has uncommitted local changes and main has diverged - the jsonl export is NOT converging until you commit or revert them (see $SYNCLOG)"
+    echo "WARNING: beads repo has uncommitted local changes and main has diverged - the checkout is NOT converging until you commit or revert them (see $SYNCLOG)"
     exit 0
 fi
 
@@ -1347,6 +1439,13 @@ elif ! git pull --rebase -q origin main >/dev/null 2>&1; then
     git rebase --abort >/dev/null 2>&1
     converge_by_reset
 fi
-git push -q origin main >/dev/null 2>&1
+# The push that has to work. Its output is kept: thrown away, a refusal that
+# will never clear by itself (a file over GitHub's size limit, a rule on the
+# branch) looked exactly like a push that worked.
+if push_out=$(git push -q origin main 2>&1); then
+    rm -f "$GIT_PUSH_MARKER"
+else
+    note_git_push_failure "$push_out"
+fi
 
 exit 0

@@ -17,7 +17,7 @@ WS="$HOME/work/acme"      # your workspace root (not a git repo)
    ```
 4. **Bootstrap the database and check it.**
    ```sh
-   cd "$WS/beads" && bd bootstrap --yes && bd status && bd statuses   # 4,000+ issues, in_review listed
+   cd "$WS/beads" && bd bootstrap --yes && bd status && bd statuses   # 4,000+ issues, in_review and parked listed
    bd dolt status                                                     # must say server, not embedded
    ```
 5. **Give your agents the team rules.** The rules file is a symlink, so it can never be stale; the settings file is generated once from the template. Credentials never go in `settings.json`; put them in `settings.local.json`.
@@ -28,16 +28,16 @@ WS="$HOME/work/acme"      # your workspace root (not a git repo)
    ```
 6. **Verify.** Start a fresh session in `$WS`, or run the checks directly:
    ```sh
-   cd "$WS/beads" && bd prime | wc -c          # about 2,200 bytes, not 111,000
+   cd "$WS/beads" && bd prime | wc -c          # about 5,700 bytes, not 111,000
    scripts/bd-health                            # silent when clean
    scripts/bd-setup-sync "$WS/beads"            # "Beads setup is current"
    ```
-7. **One machine only, the always-on one:** `scripts/bd-hygiene --install-launchd` (hourly duplicates, stale beads, oldest in_progress/in_review). Everyone else skips this.
+7. **One machine only, the always-on one:** `scripts/bd-hygiene --install-launchd` (hourly duplicates, the backlog targets once a day), `scripts/bd-undefer-due --install-launchd` (hourly: deferred beads come back on their date) and `scripts/bd-park --install-launchd` (daily: beads nobody took are parked). Everyone else skips this.
 
 ## Every day
 
 ```sh
-bd ready                          # find work          bd show <id>
+bd-ready                          # find work          bd-brief <id>   # read it, newest first
 bd update <id> --claim            # claim it           bd find-duplicates   # once, after claiming
 # work in a worktree under .worktrees/, never in a shared checkout
 # open the PR with a `Bead: <id>` body line (`Beads: <a>, <b>` for several) - it is the

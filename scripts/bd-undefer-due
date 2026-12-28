@@ -1,0 +1,356 @@
+#!/usr/bin/env -S python3 -I
+"""bd-undefer-due: a bead deferred until a date comes back on that date.
+
+`bd defer <id> --until <date>` sets the status to `deferred` and stores the
+date. Nothing reads the date again: `bd ready` leaves every deferred bead out,
+so one deferred until last month is as hidden as one deferred until next year.
+In the tracker this setup grew in, half of the deferred beads turned out to have
+a date in the past, urgent ones among them. The
+workspace rules say a deferred check "comes back once". This script is what
+makes that true.
+
+Each run:
+  - reads every deferred bead
+  - for each one whose date has passed: confirms it is still deferred, runs
+    `bd undefer` (status open, back in `bd ready`), and leaves one comment that
+    says it came back, what date it waited for, and what to do with it
+  - prints the deferred beads that have no date at all: those never come back
+
+It is a dry run unless --apply is given. It never closes, edits or re-defers a
+bead, and it never touches one whose date is still ahead.
+
+Usage:
+  bd-undefer-due                 list what is due, write nothing
+  bd-undefer-due --apply         bring them back
+  bd-undefer-due --apply --limit 50     the 50 longest overdue, the rest next run
+  bd-undefer-due --quiet         print only when something is due or failed
+  bd-undefer-due --install-launchd | --uninstall-launchd   hourly --apply, macOS
+
+Exit: 0 nothing due, or everything due was brought back
+      1 the tracker could not be read; nothing changed
+      2 usage
+      3 dry run, and something is due
+      4 --apply ran and at least one bead failed (the others are done)
+
+Env: BD_BIN (default bd)
+     BD_UNDEFER_NOW        pins "now" (YYYY-MM-DDTHH:MM:SSZ) for the tests
+     BD_UNDEFER_LOG        default ~/.claude/logs/beads-undefer.log
+"""
+
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+BD = os.environ.get("BD_BIN", "bd")
+SCRIPT_PATH = pathlib.Path(__file__).resolve()
+BEADS_REPO = SCRIPT_PATH.parent.parent
+DEFAULT_LIMIT = 500      # a run that finds more than this due is more likely a wrong clock than a backlog
+
+
+def workspace():
+    """The directory the tracker repo is checked out in.
+
+    BEADS_DIR is the operator's own statement of which tracker this is, so it
+    wins: run from a worktree under .worktrees/, the script's own parent is
+    the wrong directory.
+    """
+    beads_dir = os.environ.get("BEADS_DIR")
+    if beads_dir and os.path.isdir(beads_dir):
+        return pathlib.Path(beads_dir).resolve().parent.parent
+    return BEADS_REPO.parent
+
+
+WORKSPACE = workspace()
+LAUNCHD_LABEL = f"io.beads.undefer-due.{WORKSPACE.name}"
+PLIST_PATH = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+LOG_PATH = pathlib.Path(os.environ.get("BD_UNDEFER_LOG")
+                        or pathlib.Path.home() / ".claude" / "logs" / "beads-undefer.log")
+
+
+class BdError(Exception):
+    pass
+
+
+def now_utc():
+    return os.environ.get("BD_UNDEFER_NOW") or datetime.datetime.now(
+        datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def instant(value):
+    """A defer_until value as an aware datetime, or None when it cannot be read."""
+    try:
+        parsed = datetime.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed
+
+
+def bd(arguments, stdin=None, timeout=120):
+    try:
+        done = subprocess.run([BD] + list(arguments), input=stdin, text=True,
+                              capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        raise BdError(f"{BD} is not on PATH")
+    except subprocess.TimeoutExpired:
+        raise BdError(f"bd {arguments[0]} did not answer in {timeout}s")
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip().splitlines()
+        raise BdError(detail[0] if detail else f"bd {arguments[0]} exited {done.returncode}")
+    return done.stdout
+
+
+def bd_json(arguments):
+    out = bd(list(arguments) + ["--json"])
+    try:
+        return json.loads(out or "null")
+    except ValueError:
+        raise BdError(f"bd {arguments[0]} did not print JSON")
+
+
+def deferred_beads():
+    data = bd_json(["list", "--status", "deferred", "--limit", "0"])
+    if not isinstance(data, list):
+        raise BdError("bd list did not print a list")
+    return [bead for bead in data if isinstance(bead, dict) and bead.get("id")]
+
+
+def still_due(bead_id, now):
+    """Read the bead again, just before writing to it.
+
+    A run over a few hundred beads takes minutes, and someone may have closed,
+    reopened or re-deferred this one since the list was read. Undeferring a
+    bead on a stale read is how a closed bead gets reopened by a robot.
+    """
+    data = bd_json(["show", bead_id])
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if not isinstance(data, dict):
+        return False, "it could not be read again"
+    if data.get("status") != "deferred":
+        return False, f"it is {data.get('status')} now"
+    when = instant(data.get("defer_until"))
+    if when is None:
+        return False, "it has no date now"
+    if when > now:
+        return False, f"it is deferred until {data['defer_until'][:10]} now"
+    return True, ""
+
+
+def comment_for(bead, today):
+    date = (bead.get("defer_until") or "")[:10]
+    lines = [f"back from deferral {today}: this bead was deferred until {date}, that date has passed, "
+             "and it is open again."]
+    if "needs-human" in (bead.get("labels") or []):
+        lines.append("It carries needs-human: no decision was recorded on it by the date.")
+    lines.append("If what it waited on has happened, work it or close it. If it still waits, defer it again "
+                 f"with a date and the reason: bd defer {bead['id']} --until YYYY-MM-DD --reason \"what it waits on\"")
+    return "\n".join(lines)
+
+
+def describe(bead):
+    title = " ".join((bead.get("title") or "").split())
+    if len(title) > 90:
+        title = title[:89].rstrip() + "…"
+    date = (bead.get("defer_until") or "")[:10]
+    until = f"until {date}" if date else "no date"
+    return f"{bead['id']}  P{bead.get('priority', '?')}  {until}  {title}"
+
+
+def log(line):
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with LOG_PATH.open("a") as handle:
+            handle.write(f"[{stamp}] {line}\n")
+    except OSError:
+        pass
+
+
+def launchd_command(beads_dir, workspace, *arguments):
+    """The job's /bin/sh -c command, from scripts/bd_launchd.py like every launchd job that runs bd.
+
+    It exports the workspace's BEADS_DOLT_* settings before bd runs: without the
+    socket, a boot-time run starts bd's own dolt server and locks the
+    supervised one out.
+    """
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
+    import bd_launchd
+    return bd_launchd.job_command(beads_dir, workspace, SCRIPT_PATH, *arguments)
+
+
+def install_launchd():
+    beads_dir = os.environ.get("BEADS_DIR") or str(BEADS_REPO / ".beads")
+    launchd_log = f"{LOG_PATH}.launchd"
+    command = launchd_command(beads_dir, WORKSPACE, "--apply", "--quiet")
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>{command}</string>
+  </array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>{launchd_log}</string>
+  <key>StandardErrorPath</key><string>{launchd_log}</string>
+</dict>
+</plist>
+"""
+    if ".worktrees" in SCRIPT_PATH.parts:
+        print(f"bd-undefer-due: refusing to install from a worktree ({SCRIPT_PATH}): the job would break when "
+              "the worktree is removed. Run this from the main checkout.", file=sys.stderr)
+        return 2
+    PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True)
+    PLIST_PATH.write_text(plist)
+    loaded = subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST_PATH)],
+                            capture_output=True, text=True)
+    if loaded.returncode != 0:
+        print(f"bd-undefer-due: launchctl bootstrap failed: {loaded.stderr.strip()}", file=sys.stderr)
+        return 1
+    print(f"installed {PLIST_PATH} (hourly, --apply), log: {launchd_log}")
+    return 0
+
+
+def uninstall_launchd():
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True)
+    if PLIST_PATH.exists():
+        PLIST_PATH.unlink()
+    print(f"removed {LAUNCHD_LABEL}")
+    return 0
+
+
+def main(argv):
+    apply, quiet, limit = False, False, DEFAULT_LIMIT
+    arguments = list(argv)
+    while arguments:
+        argument = arguments.pop(0)
+        if argument in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if argument == "--apply":
+            apply = True
+        elif argument == "--quiet":
+            quiet = True
+        elif argument == "--limit":
+            if not arguments or not arguments[0].isdigit() or int(arguments[0]) < 1:
+                print("bd-undefer-due: --limit needs a number above 0", file=sys.stderr)
+                return 2
+            limit = int(arguments.pop(0))
+        elif argument == "--install-launchd":
+            return install_launchd()
+        elif argument == "--uninstall-launchd":
+            return uninstall_launchd()
+        else:
+            print(f"bd-undefer-due: unknown argument {argument}", file=sys.stderr)
+            return 2
+
+    now_text = now_utc()
+    now = instant(now_text)
+    if now is None:
+        print(f"bd-undefer-due: cannot read the time {now_text!r}", file=sys.stderr)
+        return 2
+    today = now_text[:10]
+
+    try:
+        beads = deferred_beads()
+    except BdError as error:
+        print(f"bd-undefer-due: could not read the deferred beads, nothing changed: {error}", file=sys.stderr)
+        log(f"FAILED to read the deferred beads: {error}")
+        return 1
+
+    due, undated, unreadable = [], [], []
+    for bead in beads:
+        if not bead.get("defer_until"):
+            undated.append(bead)
+            continue
+        when = instant(bead["defer_until"])
+        if when is None:
+            unreadable.append(bead)
+        elif when <= now:
+            due.append((when, bead))
+    # Longest overdue first, so a --limit run takes the ones that waited longest.
+    due = [bead for _, bead in sorted(due, key=lambda pair: (pair[0], pair[1]["id"]))]
+    waiting = len(due) - limit if len(due) > limit else 0
+    batch = due[:limit]
+
+    def say(text=""):
+        print(text)
+
+    if not due:
+        if not quiet:
+            say(f"bd-undefer-due: nothing is due ({len(beads)} deferred, all with a date ahead"
+                f"{'' if not undated else f', {len(undated)} with no date'}).")
+            for bead in undated:
+                say(f"  never comes back: {describe(bead)}")
+        return 0
+
+    if not apply:
+        say(f"bd-undefer-due: {len(due)} of {len(beads)} deferred beads have a date that has passed. "
+            "Dry run, nothing written. Bring them back: bd-undefer-due --apply")
+        for bead in batch:
+            say(f"  {describe(bead)}")
+        if waiting:
+            say(f"  and {waiting} more beyond --limit {limit}")
+        for bead in undated:
+            say(f"  never comes back: {describe(bead)}")
+        for bead in unreadable:
+            say(f"  date cannot be read ({bead.get('defer_until')!r}): {bead['id']}")
+        return 3
+
+    done, skipped, failed = [], [], []
+    for bead in batch:
+        bead_id = bead["id"]
+        try:
+            due_now, why_not = still_due(bead_id, now)
+        except BdError as error:
+            failed.append((bead_id, f"could not be read again: {error}"))
+            continue
+        if not due_now:
+            skipped.append((bead_id, why_not))
+            continue
+        try:
+            bd(["undefer", bead_id])
+        except BdError as error:
+            failed.append((bead_id, f"bd undefer failed: {error}"))
+            continue
+        done.append(bead)
+        try:
+            bd(["comment", bead_id, "--stdin"], stdin=comment_for(bead, today))
+        except BdError as error:
+            failed.append((bead_id, f"it is open again, but the comment was not written: {error}"))
+
+    urgent = [bead for bead in done if bead.get("priority") in (0, 1)]
+
+    summary = (f"brought back {len(done)} of {len(due)} due"
+               f"{'' if not urgent else f', {len(urgent)} of them P0/P1'}"
+               f"{'' if not skipped else f', {len(skipped)} skipped'}"
+               f"{'' if not failed else f', {len(failed)} failed'}"
+               f"{'' if not waiting else f', {waiting} left for the next run'}")
+    log(summary + (": " + " ".join(bead["id"] for bead in done) if done else ""))
+    for bead_id, why in failed:
+        log(f"FAILED {bead_id}: {why}")
+
+    if done or failed or not quiet:
+        say(f"bd-undefer-due: {summary}.")
+        for bead in done:
+            say(f"  open again: {describe(bead)}")
+        for bead_id, why in skipped:
+            say(f"  skipped {bead_id}: {why}")
+        for bead_id, why in failed:
+            say(f"  FAILED {bead_id}: {why}")
+    return 4 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

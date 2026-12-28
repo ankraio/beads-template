@@ -299,6 +299,60 @@ cron_installed() {
     fi
 }
 
+# --- tools on PATH ----------------------------------------------------------
+# bd-brief and bd-correct are what PRIME.md tells every agent to read and
+# correct a bead with, bd-park is how a parked bead is taken (the comment on
+# every parked bead names it), bd-find is how PRIME.md says to ask what the
+# tracker already knows, and bd-ready is how it says to find work. Agents work
+# from inside the code repos and their worktrees, where
+# "beads/scripts/bd-brief" is not a path. So they are linked
+# into the directory bd itself lives in: wherever `bd` resolves, they resolve.
+#
+# Linked, never copied. A copy is one more installed file that goes stale with
+# no diff to show it, which is the bug this whole script exists for; a link
+# always runs the checkout's current version.
+#
+# It only ever CREATES a link. A regular file of that name is somebody else's
+# and is left alone, and so is a link that already resolves, even to another
+# beads checkout: a machine can have more than one tracker, the scripts are the
+# same for all of them (they call whichever `bd` the caller's BEADS_DIR names),
+# and two setups rewriting one link on every run would never settle. Only a
+# dangling link, left by a checkout that moved, is replaced.
+#
+# Prints one line per tool: "<tool> linked|ok|kept|blocked|unwritable|missing".
+SETUP_TOOLS="bd-brief bd-correct bd-park bd-find bd-ready"
+link_tools() {
+    lt_repo=$1
+    lt_bin=$2
+    for lt_tool in $SETUP_TOOLS; do
+        lt_src="$lt_repo/scripts/$lt_tool"
+        lt_dst="$lt_bin/$lt_tool"
+        if [ ! -x "$lt_src" ]; then
+            printf '%s missing\n' "$lt_tool"
+            continue
+        fi
+        if [ -L "$lt_dst" ]; then
+            if [ -e "$lt_dst" ]; then
+                if [ "$(readlink "$lt_dst")" = "$lt_src" ]; then
+                    printf '%s ok\n' "$lt_tool"
+                else
+                    printf '%s kept\n' "$lt_tool"
+                fi
+                continue
+            fi
+            rm -f "$lt_dst" 2>/dev/null
+        elif [ -e "$lt_dst" ]; then
+            printf '%s blocked\n' "$lt_tool"
+            continue
+        fi
+        if ln -s "$lt_src" "$lt_dst" 2>/dev/null; then
+            printf '%s linked\n' "$lt_tool"
+        else
+            printf '%s unwritable\n' "$lt_tool"
+        fi
+    done
+}
+
 [ "${BD_SETUP_SYNC_LIB:-0}" = 1 ] && return 0
 
 # --- arguments --------------------------------------------------------------
@@ -498,6 +552,33 @@ while IFS=$'\t' read -r name tmpl target mode perms; do
 done <<EOF
 $(setup_manifest "$BEADS_REPO" "$WS")
 EOF
+
+# Tools on PATH (see link_tools). Linked from the MAIN checkout, never from the
+# worktree this may have been invoked from: a worktree is deleted when its
+# branch merges, and the link would dangle. Runs on every check, not only with
+# --apply, because it can only add a link and cannot overwrite anything.
+# BD_SETUP_TOOLS_BIN names the directory; set it empty to switch this off.
+if [ -n "${BD_SETUP_TOOLS_BIN+set}" ]; then
+    tools_bin=$BD_SETUP_TOOLS_BIN
+else
+    tools_bin=$(command -v bd 2>/dev/null)
+    [ -n "$tools_bin" ] && tools_bin=$(dirname "$tools_bin")
+fi
+if [ -n "$tools_bin" ] && [ -d "$tools_bin" ]; then
+    tools_repo=$BEADS_REPO
+    if [ -n "$main_checkout" ] && [ -d "$main_checkout" ]; then
+        tools_repo=$main_checkout
+    fi
+    while read -r tool_name tool_verdict; do
+        case "$tool_verdict" in
+            linked) actions="$actions linked:$tool_name"; note "  $tool_name: linked into $tools_bin" ;;
+            blocked) note "  $tool_name: NOT LINKED: $tools_bin/$tool_name exists and is not a link. Move it away and run this again." ;;
+            unwritable) note "  $tool_name: NOT LINKED: cannot write to $tools_bin. Link it by hand: ln -s '$tools_repo/scripts/$tool_name' <a directory on PATH>/$tool_name" ;;
+        esac
+    done <<TOOLS_EOF
+$(link_tools "$tools_repo" "$tools_bin")
+TOOLS_EOF
+fi
 
 # The hook is the one artifact whose staleness has already cost us days, so it
 # gets named rather than folded into a count.

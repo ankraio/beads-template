@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/bd-undefer-due, with a fake bd. No tracker, no
+# network.
+#
+# What they pin, in order of what would hurt most if it broke:
+#   1. it only ever touches a deferred bead whose date has passed: not one whose
+#      date is ahead, not one with no date, and not one that somebody closed or
+#      re-deferred after the list was read
+#   2. without --apply it writes nothing
+#   3. a bead it brings back says so in a comment that keeps the old date
+#   4. one failure does not stop the rest, and is never reported as done
+#   5. the P0/P1 beads it brought back are counted and named
+#
+# Run: scripts/test-bd-undefer-due
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+UNDEFER="$SCRIPT_DIR/bd-undefer-due"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/bin"
+
+# --- fake bd ----------------------------------------------------------------
+# Models exactly the four calls the script makes and exits 64 on anything
+# else, so a new call cannot pass by accident.
+#   FAKE_BD_DB      json: {"issues": {id: {...}}, "comments": {id: [text]}}
+#   FAKE_BD_CALLS   log of every call
+#   FAKE_BD_FAIL    comma list of "<command>" or "<command>:<id>" that exit 1
+#   FAKE_BD_STALE   id whose `show` answers status closed (changed after the list)
+cat > "$TMP/bin/bd" <<'FAKE'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+db_path = os.environ["FAKE_BD_DB"]
+db = json.load(open(db_path))
+with open(os.environ["FAKE_BD_CALLS"], "a") as log:
+    log.write(" ".join(args) + "\n")
+fail = [f for f in os.environ.get("FAKE_BD_FAIL", "").split(",") if f]
+def failing(command, bead=None):
+    return command in fail or (bead and f"{command}:{bead}" in fail)
+def save():
+    json.dump(db, open(db_path, "w"))
+if args[:1] == ["list"] and args[1:] == ["--status", "deferred", "--limit", "0", "--json"]:
+    if failing("list"):
+        sys.stderr.write("Error: database is locked\n"); sys.exit(1)
+    if os.environ.get("FAKE_BD_GARBAGE"):
+        print("not json"); sys.exit(0)
+    print(json.dumps([i for i in db["issues"].values() if i["status"] == "deferred"])); sys.exit(0)
+if args[:1] == ["show"] and len(args) == 3 and args[2] == "--json":
+    bead = args[1]
+    if failing("show", bead):
+        sys.stderr.write("Error: connection refused\n"); sys.exit(1)
+    issue = dict(db["issues"][bead])
+    if os.environ.get("FAKE_BD_STALE") == bead:
+        issue["status"] = "closed"
+    print(json.dumps([issue])); sys.exit(0)
+if args[:1] == ["undefer"] and len(args) == 2:
+    bead = args[1]
+    if failing("undefer", bead):
+        sys.stderr.write("Error: write failed\n"); sys.exit(1)
+    db["issues"][bead]["status"] = "open"
+    save(); sys.exit(0)
+if args[:1] == ["comment"] and len(args) == 3 and args[2] == "--stdin":
+    bead = args[1]
+    if failing("comment", bead):
+        sys.stderr.write("Error: comment failed\n"); sys.exit(1)
+    db["comments"].setdefault(bead, []).append(sys.stdin.read())
+    save(); sys.exit(0)
+sys.stderr.write("fake bd: call not modelled: " + " ".join(args) + "\n")
+sys.exit(64)
+FAKE
+chmod +x "$TMP/bin/bd"
+
+export BD_BIN="$TMP/bin/bd" FAKE_BD_DB="$TMP/db.json" FAKE_BD_CALLS="$TMP/calls.log"
+export BD_UNDEFER_NOW=2026-11-30T12:00:00Z BD_UNDEFER_LOG="$TMP/undefer.log"
+unset BEADS_DIR
+
+FAILED=0
+pass() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n     %s\n' "$1" "$2"; FAILED=$((FAILED + 1)); }
+is() { [ "$2" = "$3" ] && pass "$1" || fail "$1" "wanted [$2] got [$3]"; }
+has() { case "$3" in *"$2"*) pass "$1" ;; *) fail "$1" "missing: $2" ;; esac; }
+lacks() { case "$3" in *"$2"*) fail "$1" "should not contain: $2" ;; *) pass "$1" ;; esac; }
+status_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["issues"][sys.argv[2]]["status"])' "$FAKE_BD_DB" "$1"; }
+comments_of() { python3 -c 'import json,sys; sys.stdout.write("\n---\n".join(json.load(open(sys.argv[1]))["comments"].get(sys.argv[2], [])))' "$FAKE_BD_DB" "$1"; }
+writes() { grep -cE '^(undefer|comment) ' "$FAKE_BD_CALLS" 2>/dev/null || true; }
+
+# due-old   P2, 16 days over        due-p1   P1, 5 days over, needs-human
+# due-now   P3, due this second     future   P1, date ahead
+# undated   P2, deferred, no date   open     P0, open, date in the past
+seed() {
+    : > "$FAKE_BD_CALLS"; rm -f "$BD_UNDEFER_LOG"
+    python3 - "$FAKE_BD_DB" <<'PY'
+import json, sys
+def bead(i, status, priority, until, labels=(), title=None):
+    d = {"id": i, "status": status, "priority": priority, "title": title or f"title of {i}", "labels": list(labels)}
+    if until:
+        d["defer_until"] = until
+    return d
+issues = [
+    bead("due-old", "deferred", 2, "2026-11-14T23:00:00Z"),
+    bead("due-p1", "deferred", 1, "2026-11-25T08:00:00Z", ["needs-human", "area:ops"], "Decide the retention window"),
+    bead("due-now", "deferred", 3, "2026-11-30T12:00:00Z"),
+    bead("future", "deferred", 1, "2026-12-01T00:00:00Z"),
+    bead("undated", "deferred", 2, None),
+    bead("open", "open", 0, "2026-11-01T00:00:00Z"),
+]
+json.dump({"issues": {i["id"]: i for i in issues}, "comments": {}}, open(sys.argv[1], "w"))
+PY
+}
+
+echo "test-bd-undefer-due"
+
+# --- dry run ----------------------------------------------------------------
+seed
+out=$("$UNDEFER" 2>&1); rc=$?
+is "a dry run that finds due beads exits 3" 3 "$rc"
+has "it says how many are due" "3 of 5 deferred beads" "$out"
+has "it names a due bead" "due-old  P2  until 2026-11-14" "$out"
+has "a bead due this very second counts" "due-now" "$out"
+lacks "a bead whose date is ahead is not listed as due" "future  P1" "$out"
+has "a deferred bead with no date is called out" "never comes back: undated  P2  no date  title of undated" "$out"
+is "a dry run writes nothing" 0 "$(writes)"
+is "the longest overdue comes first" "due-old" "$(printf '%s\n' "$out" | sed -n 2p | awk '{print $1}')"
+
+# --- apply ------------------------------------------------------------------
+seed
+out=$("$UNDEFER" --apply 2>&1); rc=$?
+is "an apply run that brings everything back exits 0" 0 "$rc"
+is "the overdue bead is open" open "$(status_of due-old)"
+is "the P1 bead is open" open "$(status_of due-p1)"
+is "the bead due this second is open" open "$(status_of due-now)"
+is "the bead whose date is ahead stays deferred" deferred "$(status_of future)"
+is "the bead with no date stays deferred" deferred "$(status_of undated)"
+is "the open bead is untouched" 0 "$(grep -c ' open' "$FAKE_BD_CALLS" || true)"
+has "the summary counts them" "brought back 3 of 3 due, 1 of them P0/P1" "$out"
+c=$(comments_of due-old)
+has "the comment says it came back, and when" "back from deferral 2026-11-30" "$c"
+has "the comment keeps the date it waited for" "deferred until 2026-11-14" "$c"
+has "the comment says how to defer it again" "bd defer due-old --until YYYY-MM-DD --reason \"what it waits on\"" "$c"
+# `bd comments` and `bd show` render a comment as markdown and drop anything in
+# angle brackets: the first live run's comments read "--until  --reason """.
+case "$c" in *"<"*|*">"*) fail "the comment has no angle brackets, which bd's own reader strips" "$c" ;; *) pass "the comment has no angle brackets, which bd's own reader strips" ;; esac
+lacks "a bead without needs-human gets no decision line" "needs-human" "$c"
+has "a needs-human bead is told no decision was recorded" "It carries needs-human: no decision was recorded" "$(comments_of due-p1)"
+is "each bead gets exactly one comment" 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["comments"]["due-p1"]))' "$FAKE_BD_DB")"
+is "the bead whose date is ahead gets no comment" "" "$(comments_of future)"
+
+# The P0/P1 bead it brought back is named with its priority, date and title.
+has "the P1 bead is named" "open again: due-p1  P1  until 2026-11-25  Decide the retention window" "$out"
+lacks "a bead that stayed deferred is not named as open" "open again: future" "$out"
+has "the run is logged with the ids" "due-old due-p1 due-now" "$(cat "$BD_UNDEFER_LOG")"
+
+# A second run finds nothing: the beads are open now.
+out=$("$UNDEFER" --apply 2>&1); rc=$?
+is "a second run has nothing to do" 0 "$rc"
+has "and says so" "nothing is due" "$out"
+out=$("$UNDEFER" --apply --quiet 2>&1)
+is "--quiet prints nothing when nothing is due" "" "$out"
+
+# --- the bead changed after the list was read --------------------------------
+seed
+out=$(FAKE_BD_STALE=due-old "$UNDEFER" --apply 2>&1); rc=$?
+is "a bead closed after the list was read is not a failure" 0 "$rc"
+is "it is never undeferred" 0 "$(grep -c '^undefer due-old' "$FAKE_BD_CALLS" || true)"
+has "it is reported as skipped, with why" "skipped due-old: it is closed now" "$out"
+is "the others are still brought back" open "$(status_of due-p1)"
+
+# --- failures ---------------------------------------------------------------
+seed
+out=$(FAKE_BD_FAIL=undefer:due-old "$UNDEFER" --apply --quiet 2>&1); rc=$?
+is "a failed undefer makes the run exit 4" 4 "$rc"
+is "the failed bead stays deferred" deferred "$(status_of due-old)"
+is "the failed bead gets no comment" "" "$(comments_of due-old)"
+has "the failure is named, even with --quiet" "FAILED due-old: bd undefer failed" "$out"
+is "the beads after it are still brought back" open "$(status_of due-now)"
+has "the summary does not count the failed bead" "brought back 2 of 3 due" "$out"
+
+seed
+out=$(FAKE_BD_FAIL=comment:due-p1 "$UNDEFER" --apply 2>&1); rc=$?
+is "a failed comment makes the run exit 4" 4 "$rc"
+is "the bead is open all the same" open "$(status_of due-p1)"
+has "it says the bead is open but the comment is missing" "FAILED due-p1: it is open again, but the comment was not written" "$out"
+
+seed
+out=$(FAKE_BD_FAIL=show:due-old "$UNDEFER" --apply 2>&1); rc=$?
+is "a bead that cannot be read again is a failure, not a guess" 4 "$rc"
+is "it is not undeferred on the stale read" deferred "$(status_of due-old)"
+
+seed
+out=$(FAKE_BD_FAIL=list "$UNDEFER" --apply 2>&1); rc=$?
+is "a tracker that cannot be read exits 1" 1 "$rc"
+has "it says nothing changed" "nothing changed: Error: database is locked" "$out"
+is "and writes nothing" 0 "$(writes)"
+
+seed
+out=$(FAKE_BD_GARBAGE=1 "$UNDEFER" --apply 2>&1); rc=$?
+is "output that is not JSON exits 1" 1 "$rc"
+is "and writes nothing" 0 "$(writes)"
+
+# --- limit ------------------------------------------------------------------
+seed
+out=$("$UNDEFER" --apply --limit 1 2>&1); rc=$?
+is "--limit 1 exits 0" 0 "$rc"
+is "it takes the longest overdue" open "$(status_of due-old)"
+is "and leaves the next one deferred" deferred "$(status_of due-p1)"
+has "and says how many are left" "brought back 1 of 3 due, 2 left for the next run" "$out"
+lacks "no P0/P1 count when none came back in this run" "P0/P1" "$out"
+
+# --- usage ------------------------------------------------------------------
+seed
+"$UNDEFER" --limit 0 >/dev/null 2>&1; is "--limit 0 is refused" 2 "$?"
+"$UNDEFER" --limit >/dev/null 2>&1; is "--limit with no number is refused" 2 "$?"
+"$UNDEFER" --nonsense >/dev/null 2>&1; is "an unknown argument is refused" 2 "$?"
+is "a refused call reads nothing" 0 "$(wc -l < "$FAKE_BD_CALLS" | tr -d ' ')"
+out=$(BD_BIN="$TMP/bin/no-such-bd" "$UNDEFER" --apply 2>&1); rc=$?
+is "a missing bd exits 1" 1 "$rc"
+has "and says so" "is not on PATH" "$out"
+
+echo
+if [ "$FAILED" -gt 0 ]; then
+    echo "test-bd-undefer-due: $FAILED failed"
+    exit 1
+fi
+echo "test-bd-undefer-due: all passed"
